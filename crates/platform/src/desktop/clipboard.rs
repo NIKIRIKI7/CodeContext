@@ -77,7 +77,7 @@ impl InMemoryClipboard {
     }
 
     pub fn last_text(&self) -> String {
-        self.buffer.lock().map(|g| g.clone()).unwrap_or_default()
+        self.buffer.lock().map_or_default(|g| g.clone())
     }
 
     #[inline]

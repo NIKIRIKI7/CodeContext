@@ -103,7 +103,7 @@ impl SystemGlobalHotkey {
 impl GlobalHotkeyPort for SystemGlobalHotkey {
     #[inline]
     fn status(&self) -> HotkeyRegistrationStatus {
-        self.state.lock().map(|g| g.status.clone()).unwrap_or_default()
+        self.state.lock().map_or_default(|g| g.status.clone())
     }
 
     fn register_shortcut(

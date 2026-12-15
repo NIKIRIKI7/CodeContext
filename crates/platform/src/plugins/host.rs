@@ -89,7 +89,7 @@ impl SystemPluginHost {
 
 impl PluginHostPort for SystemPluginHost {
     fn list_plugins(&self) -> Vec<PluginDescriptor> {
-        self.state.lock().map(|g| g.plugins.clone()).unwrap_or_default()
+        self.state.lock().map_or_default(|g| g.plugins.clone())
     }
 
     fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) -> Result<(), PluginPortError> {

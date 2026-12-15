@@ -604,7 +604,7 @@ impl SystemUpdater {
 
 impl UpdaterPort for SystemUpdater {
     fn current_version(&self) -> SemanticVersion {
-        self.state.lock().map(|g| g.current_version).unwrap_or_default()
+        self.state.lock().map_or_default(|g| g.current_version)
     }
 
     fn self_install_status(&self) -> SelfInstallStatus {
@@ -624,7 +624,7 @@ impl UpdaterPort for SystemUpdater {
     }
 
     fn stage(&self) -> UpdateStage {
-        self.state.lock().map(|g| g.stage.clone()).unwrap_or_default()
+        self.state.lock().map_or_default(|g| g.stage.clone())
     }
 
     fn switch_channel_cached(&self, channel: UpdateChannel) -> UpdateStage {
