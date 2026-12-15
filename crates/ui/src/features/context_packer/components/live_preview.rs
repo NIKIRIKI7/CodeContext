@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use core::preset::models::template::SystemPromptMode;
+use core::preset::models::template::{PackContentMode, SystemPromptMode};
 use gpui::{
     App, ClickEvent, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _,
     UniformListScrollHandle, Window, div, px,
@@ -15,6 +15,7 @@ use crate::shared::primitives::icon::UiIcon;
 use crate::theme::{FONT_FAMILY_UI, ThemeTokens, format_bytes_human, format_tokens_estimate};
 
 pub type SelectChunkCallback = Arc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+pub type SelectPackModeCallback = Arc<dyn Fn(PackContentMode, &mut Window, &mut App) + 'static>;
 pub type PreviewActionCallback = Arc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(Debug, Clone)]
@@ -35,8 +36,11 @@ pub struct LivePreviewProps {
 #[derive(IntoElement)]
 pub struct LivePreviewComponent {
     props: LivePreviewProps,
+    pack_content_mode: PackContentMode,
     scroll_handle: Option<UniformListScrollHandle>,
     on_select_chunk: Option<SelectChunkCallback>,
+    on_select_pack_mode: Option<SelectPackModeCallback>,
+    on_open_request_modal: Option<PreviewActionCallback>,
     on_open_prompt_modal: Option<PreviewActionCallback>,
     on_open_meta: Option<PreviewActionCallback>,
     on_copy: Option<PreviewActionCallback>,
@@ -44,7 +48,10 @@ pub struct LivePreviewComponent {
 
 impl fmt::Debug for LivePreviewComponent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LivePreviewComponent").field("props", &self.props).finish_non_exhaustive()
+        f.debug_struct("LivePreviewComponent")
+            .field("props", &self.props)
+            .field("pack_content_mode", &self.pack_content_mode)
+            .finish_non_exhaustive()
     }
 }
 
@@ -53,12 +60,22 @@ impl LivePreviewComponent {
     pub const fn new(props: LivePreviewProps) -> Self {
         Self {
             props,
+            pack_content_mode: PackContentMode::Full,
             scroll_handle: None,
             on_select_chunk: None,
+            on_select_pack_mode: None,
+            on_open_request_modal: None,
             on_open_prompt_modal: None,
             on_open_meta: None,
             on_copy: None,
         }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_pack_content_mode(mut self, mode: PackContentMode) -> Self {
+        self.pack_content_mode = mode;
+        self
     }
 
     #[must_use]
@@ -75,6 +92,26 @@ impl LivePreviewComponent {
         handler: impl Fn(usize, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_select_chunk = Some(Arc::new(handler));
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn on_select_pack_mode(
+        mut self,
+        handler: impl Fn(PackContentMode, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_select_pack_mode = Some(Arc::new(handler));
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn on_open_request_modal(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_request_modal = Some(Arc::new(handler));
         self
     }
 
@@ -182,6 +219,14 @@ impl RenderOnce for LivePreviewComponent {
             copy_btn = copy_btn.on_click(move |ev, w, c| cb(ev, w, c));
         }
 
+        let mode_bar = render_pack_mode_bar(
+            self.pack_content_mode,
+            labels,
+            theme,
+            self.on_select_pack_mode.as_ref(),
+            self.on_open_request_modal.as_ref(),
+        );
+
         let chunk_bar = render_chunk_selector_bar(
             self.props.active_chunk_index,
             self.props.total_chunks,
@@ -218,9 +263,72 @@ impl RenderOnce for LivePreviewComponent {
                     .child(left_info)
                     .child(copy_btn),
             )
+            .child(mode_bar)
             .child(chunk_bar)
             .child(div().flex_1().overflow_hidden().child(text_view))
     }
+}
+
+fn render_pack_mode_bar(
+    active_mode: PackContentMode,
+    labels: &'static UiLabels,
+    theme: &'static ThemeTokens,
+    on_select: Option<&SelectPackModeCallback>,
+    on_open_request: Option<&PreviewActionCallback>,
+) -> impl IntoElement + use<> {
+    let modes: &[(&str, &str, PackContentMode)] = &[
+        ("pack-mode-prompts", labels.pack_mode_prompts, PackContentMode::PromptsOnly),
+        ("pack-mode-tree", labels.pack_mode_tree, PackContentMode::TreeOnly),
+        ("pack-mode-signatures", labels.pack_mode_signatures, PackContentMode::SignaturesOnly),
+        ("pack-mode-full", labels.pack_mode_full, PackContentMode::Full),
+    ];
+
+    let mut left_modes =
+        div().flex().flex_row().flex_wrap().items_center().gap(px(theme.spacing.xs)).child(
+            div()
+                .font_family(FONT_FAMILY_UI)
+                .text_xs()
+                .text_color(theme.colors.text_muted)
+                .child(labels.pack_mode_label),
+        );
+
+    for &(id, title, mode) in modes {
+        let mut btn = UiButton::new(id, title)
+            .variant(ButtonVariant::FilterPill)
+            .with_theme(theme)
+            .active(mode == active_mode);
+
+        if let Some(cb) = on_select {
+            let cb_clone = Arc::clone(cb);
+            btn = btn.on_click(move |_ev, win, cx| cb_clone(mode, win, cx));
+        }
+        left_modes = left_modes.child(btn);
+    }
+
+    let mut request_btn = UiButton::new("btn-open-ai-file-request", labels.btn_ai_file_request)
+        .icon(UiIcon::Search)
+        .variant(ButtonVariant::FilterPill)
+        .with_theme(theme);
+    if let Some(cb) = on_open_request {
+        let cb_clone = Arc::clone(cb);
+        request_btn = request_btn.on_click(move |ev, win, cx| cb_clone(ev, win, cx));
+    }
+
+    div()
+        .w_full()
+        .px(px(theme.spacing.xl))
+        .py(px(theme.spacing.xs))
+        .bg(theme.colors.bg_panel)
+        .border_b_1()
+        .border_color(theme.colors.border)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(theme.spacing.xs))
+        .child(left_modes)
+        .child(request_btn)
 }
 
 fn render_chunk_selector_bar(

@@ -37,8 +37,24 @@ pub const MAX_LARGE_FILE_THRESHOLD_BYTES: u64 = 104_857_600;
 
 pub const MIN_ALLOWED_CHUNK_BYTES: usize = 4_096;
 
+pub const DEFAULT_DEP_MAX_DEPTH: u8 = 2;
+pub const MIN_ALLOWED_DEP_DEPTH: u8 = 1;
+pub const MAX_ALLOWED_DEP_DEPTH: u8 = 8;
+
+pub const DEFAULT_DEP_MAX_ADDED_FILES: usize = 30;
+pub const MIN_ALLOWED_DEP_ADDED_FILES: usize = 1;
+pub const MAX_ALLOWED_DEP_ADDED_FILES: usize = 200;
+
 const fn default_true() -> bool {
     true
+}
+
+const fn default_dep_max_depth() -> u8 {
+    DEFAULT_DEP_MAX_DEPTH
+}
+
+const fn default_dep_max_added_files() -> usize {
+    DEFAULT_DEP_MAX_ADDED_FILES
 }
 
 pub fn default_excluded_folder_names() -> Vec<String> {
@@ -50,6 +66,60 @@ pub fn default_excluded_folder_names() -> Vec<String> {
 pub enum FolderOverrideMode {
     Include,
     Exclude,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyDirection {
+    #[default]
+    Outgoing,
+    Incoming,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyRenderMode {
+    #[default]
+    SameAsPrimary,
+    SignaturesOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyUiBehavior {
+    #[default]
+    MarkAutoInTree,
+    ExpandOnPackOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyExpansionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_dep_max_depth")]
+    pub max_depth: u8,
+    #[serde(default)]
+    pub direction: DependencyDirection,
+    #[serde(default = "default_dep_max_added_files")]
+    pub max_added_files: usize,
+    #[serde(default)]
+    pub render_mode: DependencyRenderMode,
+    #[serde(default)]
+    pub ui_behavior: DependencyUiBehavior,
+}
+
+impl Default for DependencyExpansionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_depth: DEFAULT_DEP_MAX_DEPTH,
+            direction: DependencyDirection::Outgoing,
+            max_added_files: DEFAULT_DEP_MAX_ADDED_FILES,
+            render_mode: DependencyRenderMode::SameAsPrimary,
+            ui_behavior: DependencyUiBehavior::MarkAutoInTree,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +203,8 @@ pub struct Preset {
     #[serde(default)]
     pub folder_filters: FolderFilters,
     #[serde(default)]
+    pub dependencies: DependencyExpansionConfig,
+    #[serde(default)]
     pub explicitly_allowed_secrets: Vec<String>,
     pub max_depth: usize,
     pub max_files: usize,
@@ -161,6 +233,7 @@ impl Preset {
             exclude_globs: Vec::new(),
             filters: FileFilters::default(),
             folder_filters: FolderFilters::default(),
+            dependencies: DependencyExpansionConfig::default(),
             explicitly_allowed_secrets: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             max_files: DEFAULT_MAX_FILES,

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use core::preset::models::template::{
     DEFAULT_FILE_FOOTER, DEFAULT_FILE_HEADER_PREFIX, OutputTemplate, ParserConfig,
 };
@@ -37,15 +39,12 @@ pub(crate) fn autofix_response_with_config(
     let (unwrapped_initial, outer_fence_stripped_1) =
         strip_outer_markdown_wrapper(raw, header_prefix, footer_marker);
     let normalized_fences = normalize_glued_code_fences(unwrapped_initial);
+    let norm_ref = normalized_fences.as_ref();
 
-    let start_idx_1 = find_first_block_offset(
-        &normalized_fences,
-        header_prefix,
-        search_marker,
-        config.enable_unified_diff,
-    )
-    .unwrap_or(0);
-    let slice_after_preamble = normalized_fences.get(start_idx_1..).unwrap_or(&normalized_fences);
+    let start_idx_1 =
+        find_first_block_offset(norm_ref, header_prefix, search_marker, config.enable_unified_diff)
+            .unwrap_or(0);
+    let slice_after_preamble = norm_ref.get(start_idx_1..).unwrap_or(norm_ref);
 
     let (unwrapped_second, outer_fence_stripped_2) =
         strip_outer_markdown_wrapper(slice_after_preamble, header_prefix, footer_marker);
@@ -162,7 +161,24 @@ fn strip_outer_markdown_wrapper<'a>(
     (cleaned, true)
 }
 
-fn normalize_glued_code_fences(input: &str) -> String {
+fn has_glued_code_fence(input: &str) -> bool {
+    if !input.contains(CODE_FENCE) {
+        return false;
+    }
+    input.lines().any(|raw_line| {
+        let trimmed_end = raw_line.trim_end_matches('\r');
+        let trimmed = trimmed_end.trim_start();
+        !trimmed.starts_with(CODE_FENCE)
+            && trimmed_end.ends_with(CODE_FENCE)
+            && !trimmed_end.contains('\"')
+            && !trimmed_end.contains('\'')
+    })
+}
+
+fn normalize_glued_code_fences(input: &str) -> Cow<'_, str> {
+    if !has_glued_code_fence(input) {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len() + 32);
     for line in input.split_inclusive('\n') {
         let trimmed_end = line.trim_end_matches(['\r', '\n']);
@@ -183,7 +199,7 @@ fn normalize_glued_code_fences(input: &str) -> String {
             out.push_str(line);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 pub(crate) fn rfind_line_start_marker(haystack: &str, marker: &str) -> Option<usize> {

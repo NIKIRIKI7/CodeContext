@@ -90,16 +90,27 @@ pub fn compute_sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 72) & !63);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
+    let (full_chunks, remainder) = data.as_chunks::<64>();
+    for chunk in full_chunks {
         compress_sha256_block(&mut state, chunk);
+    }
+
+    let mut tail = [0_u8; 128];
+    let rem_len = remainder.len();
+    if let Some(dst) = tail.get_mut(..rem_len) {
+        dst.copy_from_slice(remainder);
+    }
+    if let Some(slot) = tail.get_mut(rem_len) {
+        *slot = 0x80;
+    }
+    let padded_len = if rem_len + 9 <= 64 { 64 } else { 128 };
+    if let Some(len_dst) = tail.get_mut(padded_len - 8..padded_len) {
+        len_dst.copy_from_slice(&bit_len.to_be_bytes());
+    }
+    if let Some(padded_slice) = tail.get(..padded_len) {
+        for chunk in padded_slice.as_chunks::<64>().0 {
+            compress_sha256_block(&mut state, chunk);
+        }
     }
 
     let mut out = String::with_capacity(64);
@@ -245,17 +256,14 @@ pub fn canonical_install_binary_path() -> PathBuf {
 }
 
 #[inline]
-pub fn is_valid_native_executable_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() < 65_536 {
-        return false;
-    }
+fn is_valid_native_magic(header: &[u8]) -> bool {
     if cfg!(target_os = "windows") {
-        bytes.starts_with(b"MZ")
+        header.starts_with(b"MZ")
     } else if cfg!(target_os = "linux") || cfg!(target_os = "freebsd") {
-        bytes.starts_with(b"\x7fELF")
+        header.starts_with(b"\x7fELF")
     } else if cfg!(target_os = "macos") {
         matches!(
-            bytes.get(..4),
+            header.get(..4),
             Some(
                 [0xcf | 0xce, 0xfa, 0xed, 0xfe]
                     | [0xfe, 0xed, 0xfa, 0xcf | 0xce]
@@ -267,22 +275,33 @@ pub fn is_valid_native_executable_bytes(bytes: &[u8]) -> bool {
     }
 }
 
+#[inline]
+pub fn is_valid_native_executable_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 65_536 && is_valid_native_magic(bytes)
+}
+
+fn is_valid_native_executable_file(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 65_536 {
+        return false;
+    }
+    let mut magic = [0_u8; 4];
+    file.read_exact(&mut magic).is_ok() && is_valid_native_magic(&magic)
+}
+
 pub fn repair_corrupted_canonical_binary_if_needed() {
     let canonical = canonical_install_binary_path();
     let Ok(meta) = fs::metadata(&canonical) else {
         return;
     };
-    if !meta.is_file() {
-        return;
-    }
-    let is_corrupted = if meta.len() < 65_536 {
-        true
-    } else if let Ok(existing_bytes) = fs::read(&canonical) {
-        !is_valid_native_executable_bytes(&existing_bytes)
-    } else {
-        false
-    };
-    if !is_corrupted {
+    if !meta.is_file() || is_valid_native_executable_file(&canonical) {
         return;
     }
     if let Some(valid_bytes) = find_recovery_binary_bytes(&canonical) {
@@ -417,9 +436,7 @@ impl SystemUpdater {
         repair_corrupted_canonical_binary_if_needed();
         let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("codecontext"));
         let old_artifact = current_exe.with_extension("old");
-        if old_artifact.exists()
-            && fs::read(&current_exe).is_ok_and(|b| is_valid_native_executable_bytes(&b))
-        {
+        if old_artifact.exists() && is_valid_native_executable_file(&current_exe) {
             let _ = fs::remove_file(old_artifact);
         }
         Self::with_paths(
@@ -432,7 +449,6 @@ impl SystemUpdater {
 
     #[inline]
     pub fn new_in_memory() -> Self {
-        repair_corrupted_canonical_binary_if_needed();
         let target = PathBuf::from("/virtual/in_memory/CodeContext/codecontext");
         Self::with_paths(
             UpdaterBackendMode::InMemory,

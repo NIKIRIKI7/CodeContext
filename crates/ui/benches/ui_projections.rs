@@ -16,6 +16,7 @@ use core::packing::aggregates::file_entry::FileEntry;
 use core::packing::aggregates::project::Project;
 use core::packing::ports::clipboard::ClipboardPort as _;
 use core::preset::models::preset::Preset;
+use core::preset::models::template::{PackContentMode, SystemPromptMode};
 use core::shared_kernel::fs::file_kind::FileKind;
 use core::system::ports::ipc::IpcCommand;
 use di::AppContainer;
@@ -112,7 +113,7 @@ fn bench_4_virtual_text_viewport_slice_80_rows(bencher: Bencher, start_row: usiz
 }
 
 // 5. Полная пересборка 4 МБ Live Preview из кэша в памяти при переключении чекбокса папки.
-#[divan::bench(sample_count = 30)]
+#[divan::bench(sample_count = 15)]
 fn bench_5_in_memory_live_preview_repack_4mb(bencher: Bencher) {
     let temp = TempDir::new().unwrap();
     let global_cfg = temp.path().join("global/config.json");
@@ -202,5 +203,32 @@ fn bench_7_interactive_tree_search_and_regex_validation(bencher: Bencher, mode: 
             assert_eq!(valid, 4);
             divan::black_box(valid)
         }
+    });
+}
+
+#[divan::bench(sample_count = 25)]
+fn bench_8_pack_content_mode_switching_in_memory(bencher: Bencher) {
+    let temp = TempDir::new().unwrap();
+    let global_cfg = temp.path().join("global/config.json");
+    let root = temp.path().join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let body = "pub fn step(x: u64) -> u64 { x.wrapping_add(1) }\n".repeat(40);
+    for i in 0..200 {
+        fs::write(root.join(format!("src/mod_{i}.rs")), &body).unwrap();
+    }
+
+    let container = AppContainer::for_testing(global_cfg);
+    let mut state = ContextPackerState::new(container, Some(root));
+    state.select_system_prompt_mode(SystemPromptMode::SearchReplacePatch);
+
+    bencher.counter(ItemsCount::new(3_usize)).bench_local(|| {
+        state.set_pack_content_mode(PackContentMode::PromptsOnly);
+        let p_len = state.preview_buffer().total_bytes();
+        state.set_pack_content_mode(PackContentMode::TreeOnly);
+        let t_len = state.preview_buffer().total_bytes();
+        state.set_pack_content_mode(PackContentMode::Full);
+        let f_len = state.preview_buffer().total_bytes();
+        assert!(p_len > 0 && t_len > p_len && f_len > t_len);
+        divan::black_box((p_len, t_len, f_len))
     });
 }

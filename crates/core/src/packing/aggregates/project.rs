@@ -3,9 +3,37 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::packing::aggregates::file_entry::FileEntry;
 use crate::preset::models::preset::Preset;
 use crate::shared_kernel::execution::anomaly::Anomaly;
+
+/// Происхождение выбора файла в проекте: вручную или автоматически через граф зависимостей.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SelectionOrigin {
+    #[default]
+    Unselected,
+    Manual,
+    AutoDependency {
+        min_depth: u8,
+    },
+}
+
+impl SelectionOrigin {
+    #[inline]
+    pub const fn is_manual(self) -> bool {
+        matches!(self, Self::Manual)
+    }
+
+    #[inline]
+    pub const fn auto_depth(self) -> Option<u8> {
+        match self {
+            Self::AutoDependency { min_depth } => Some(min_depth),
+            Self::Unselected | Self::Manual => None,
+        }
+    }
+}
 
 /// Сравнивает два относительных пути по правилу «папки перед файлами на каждом уровне иерархии»
 /// без единой аллокации памяти.
@@ -76,9 +104,11 @@ pub fn compare_paths_folders_first(a: &str, b: &str) -> Ordering {
 pub struct Project {
     root: PathBuf,
     entries: Vec<FileEntry>,
+    selection_origins: Vec<SelectionOrigin>,
     preset: Preset,
     anomalies: Vec<Anomaly>,
     selected_files_count: usize,
+    auto_dependency_count: usize,
     selected_bytes: u64,
 }
 
@@ -91,15 +121,28 @@ impl Project {
         anomalies: Vec<Anomaly>,
     ) -> Self {
         entries.sort_unstable_by(|a, b| compare_paths_folders_first(&a.rel_path, &b.rel_path));
+        let mut selection_origins = Vec::with_capacity(entries.len());
         let mut selected_files_count = 0;
         let mut selected_bytes = 0_u64;
         for entry in &entries {
             if entry.is_selected {
                 selected_files_count += 1;
                 selected_bytes = selected_bytes.saturating_add(entry.size_bytes);
+                selection_origins.push(SelectionOrigin::Manual);
+            } else {
+                selection_origins.push(SelectionOrigin::Unselected);
             }
         }
-        Self { root, entries, preset, anomalies, selected_files_count, selected_bytes }
+        Self {
+            root,
+            entries,
+            selection_origins,
+            preset,
+            anomalies,
+            selected_files_count,
+            auto_dependency_count: 0,
+            selected_bytes,
+        }
     }
 
     /// Возвращает корневую директорию проекта.
@@ -132,6 +175,41 @@ impl Project {
         self.selected_files_count
     }
 
+    /// Возвращает количество файлов, автоматически подтянутых графом зависимостей.
+    #[inline]
+    pub const fn auto_dependency_count(&self) -> usize {
+        self.auto_dependency_count
+    }
+
+    /// Возвращает происхождение выбора для файла с индексом `idx`.
+    #[inline]
+    pub fn selection_origin(&self, idx: usize) -> SelectionOrigin {
+        self.selection_origins.get(idx).copied().unwrap_or(SelectionOrigin::Unselected)
+    }
+
+    /// Возвращает происхождение выбора по относительному пути за $O(\log N)$.
+    #[inline]
+    pub fn selection_origin_for_path(&self, rel_path: &str) -> SelectionOrigin {
+        self.entries
+            .binary_search_by(|e| compare_paths_folders_first(e.rel_path.as_str(), rel_path))
+            .ok()
+            .map_or(SelectionOrigin::Unselected, |idx| self.selection_origin(idx))
+    }
+
+    /// Возвращает индексы всех файлов, выбранных вручную (источники для BFS-замыкания).
+    #[inline]
+    pub fn manual_selected_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(
+            self.selected_files_count.saturating_sub(self.auto_dependency_count),
+        );
+        for (idx, &origin) in self.selection_origins.iter().enumerate() {
+            if origin.is_manual() {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
     /// Возвращает суммарный размер выбранных файлов в байтах (без учёта маркеров шаблона).
     #[inline]
     pub const fn selected_bytes(&self) -> u64 {
@@ -156,19 +234,42 @@ impl Project {
             return false;
         };
         let is_allowed_secret = self.preset.is_secret_explicitly_allowed(rel_path);
+        let prev_origin = self.selection_origin(idx);
         let Some(entry) = self.entries.get_mut(idx) else {
             return false;
         };
         let size = entry.size_bytes;
-        if !entry.set_selected(selected, is_allowed_secret) {
+        let changed_selected = entry.set_selected(selected, is_allowed_secret);
+        let now_selected = entry.is_selected;
+
+        if !changed_selected {
+            if selected
+                && now_selected
+                && prev_origin.auto_depth().is_some()
+                && let Some(slot) = self.selection_origins.get_mut(idx)
+            {
+                *slot = SelectionOrigin::Manual;
+                self.auto_dependency_count = self.auto_dependency_count.saturating_sub(1);
+                return true;
+            }
             return false;
         }
-        if entry.is_selected {
+
+        if now_selected {
             self.selected_files_count += 1;
             self.selected_bytes = self.selected_bytes.saturating_add(size);
+            if let Some(slot) = self.selection_origins.get_mut(idx) {
+                *slot = SelectionOrigin::Manual;
+            }
         } else {
             self.selected_files_count = self.selected_files_count.saturating_sub(1);
             self.selected_bytes = self.selected_bytes.saturating_sub(size);
+            if prev_origin.auto_depth().is_some() {
+                self.auto_dependency_count = self.auto_dependency_count.saturating_sub(1);
+            }
+            if let Some(slot) = self.selection_origins.get_mut(idx) {
+                *slot = SelectionOrigin::Unselected;
+            }
         }
         true
     }
@@ -188,10 +289,11 @@ impl Project {
             })
         };
         let mut changed_count = 0;
-        let Some(slice) = self.entries.get_mut(start_idx..) else {
-            return 0;
-        };
-        for entry in slice {
+        let len = self.entries.len();
+        for idx in start_idx..len {
+            let Some(entry) = self.entries.get_mut(idx) else {
+                break;
+            };
             if !clean_prefix.is_empty() {
                 let inside = entry.rel_path.starts_with(clean_prefix)
                     && entry.rel_path.as_bytes().get(clean_prefix.len()).copied() == Some(b'/');
@@ -201,25 +303,104 @@ impl Project {
             }
             let is_allowed_secret =
                 has_allowed_secrets && allowed_secrets.iter().any(|s| s == &entry.rel_path);
+            let prev_origin =
+                self.selection_origins.get(idx).copied().unwrap_or(SelectionOrigin::Unselected);
             let size = entry.size_bytes;
             if entry.set_selected(selected, is_allowed_secret) {
                 changed_count += 1;
                 if entry.is_selected {
                     self.selected_files_count += 1;
                     self.selected_bytes = self.selected_bytes.saturating_add(size);
+                    if let Some(slot) = self.selection_origins.get_mut(idx) {
+                        *slot = SelectionOrigin::Manual;
+                    }
                 } else {
                     self.selected_files_count = self.selected_files_count.saturating_sub(1);
                     self.selected_bytes = self.selected_bytes.saturating_sub(size);
+                    if prev_origin.auto_depth().is_some() {
+                        self.auto_dependency_count = self.auto_dependency_count.saturating_sub(1);
+                    }
+                    if let Some(slot) = self.selection_origins.get_mut(idx) {
+                        *slot = SelectionOrigin::Unselected;
+                    }
                 }
+            } else if selected
+                && entry.is_selected
+                && prev_origin.auto_depth().is_some()
+                && let Some(slot) = self.selection_origins.get_mut(idx)
+            {
+                *slot = SelectionOrigin::Manual;
+                self.auto_dependency_count = self.auto_dependency_count.saturating_sub(1);
+                changed_count += 1;
             }
         }
         changed_count
     }
 
+    /// Снимает выделение со всех автоматически подтянутых зависимостей, не трогая ручной выбор.
+    pub fn clear_auto_dependencies(&mut self) -> usize {
+        if self.auto_dependency_count == 0 {
+            return 0;
+        }
+        let mut cleared = 0_usize;
+        for (entry, origin) in self.entries.iter_mut().zip(self.selection_origins.iter_mut()) {
+            if origin.auto_depth().is_some() {
+                if entry.is_selected {
+                    entry.is_selected = false;
+                    self.selected_files_count = self.selected_files_count.saturating_sub(1);
+                    self.selected_bytes = self.selected_bytes.saturating_sub(entry.size_bytes);
+                }
+                *origin = SelectionOrigin::Unselected;
+                cleared += 1;
+            }
+        }
+        self.auto_dependency_count = 0;
+        cleared
+    }
+
+    /// Атомарно заменяет множество автозависимостей новым списком `(entry_idx, min_depth)`.
+    /// Файлы, выбранные вручную (`SelectionOrigin::Manual`), никогда не сбрасываются.
+    pub fn apply_auto_dependencies(&mut self, auto_deps: &[(usize, u8)]) -> usize {
+        let _ = self.clear_auto_dependencies();
+        let threshold = self.preset.large_file_threshold_bytes;
+        let has_allowed_secrets = !self.preset.explicitly_allowed_secrets.is_empty();
+        let mut added = 0_usize;
+
+        for &(idx, depth) in auto_deps {
+            if self.selection_origins.get(idx).copied() != Some(SelectionOrigin::Unselected) {
+                continue;
+            }
+            let Some(entry) = self.entries.get_mut(idx) else {
+                continue;
+            };
+            let is_allowed_secret = has_allowed_secrets
+                && self.preset.explicitly_allowed_secrets.iter().any(|s| s == &entry.rel_path);
+            if !entry.can_select(is_allowed_secret) || entry.size_bytes > threshold {
+                continue;
+            }
+            if entry.set_selected(true, is_allowed_secret) {
+                self.selected_files_count += 1;
+                self.auto_dependency_count += 1;
+                self.selected_bytes = self.selected_bytes.saturating_add(entry.size_bytes);
+                if let Some(slot) = self.selection_origins.get_mut(idx) {
+                    *slot = SelectionOrigin::AutoDependency { min_depth: depth.max(1) };
+                }
+                added += 1;
+            }
+        }
+        added
+    }
+
     /// Возвращает список относительных путей всех выбранных пользователем файлов в алфавитном порядке.
     #[inline]
     pub fn selected_rel_paths(&self) -> Vec<String> {
-        self.entries.iter().filter(|e| e.is_selected).map(|e| e.rel_path.clone()).collect()
+        let mut out = Vec::with_capacity(self.selected_files_count);
+        for entry in &self.entries {
+            if entry.is_selected {
+                out.push(entry.rel_path.clone());
+            }
+        }
+        out
     }
 }
 

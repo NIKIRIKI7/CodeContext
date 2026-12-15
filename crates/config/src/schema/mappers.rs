@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 use core::preset::models::preset::{
-    FileFilters, FolderFilters, FolderOverrideMode, MAX_ALLOWED_MAX_DEPTH, MAX_ALLOWED_MAX_FILES,
-    MAX_LARGE_FILE_THRESHOLD_BYTES, MIN_ALLOWED_CHUNK_BYTES, MIN_ALLOWED_MAX_DEPTH,
+    DependencyExpansionConfig, FileFilters, FolderFilters, FolderOverrideMode,
+    MAX_ALLOWED_DEP_ADDED_FILES, MAX_ALLOWED_DEP_DEPTH, MAX_ALLOWED_MAX_DEPTH,
+    MAX_ALLOWED_MAX_FILES, MAX_LARGE_FILE_THRESHOLD_BYTES, MIN_ALLOWED_CHUNK_BYTES,
+    MIN_ALLOWED_DEP_ADDED_FILES, MIN_ALLOWED_DEP_DEPTH, MIN_ALLOWED_MAX_DEPTH,
     MIN_ALLOWED_MAX_FILES, MIN_LARGE_FILE_THRESHOLD_BYTES, Preset,
 };
 use core::preset::models::resolution::{
@@ -16,9 +18,10 @@ use core::preset::models::template::{
 };
 
 use super::dtos::{
-    CURRENT_SCHEMA_VERSION, FileFiltersDto, FileFiltersOverlayDto, FolderFiltersDto,
-    FolderFiltersOverlayDto, GlobalConfigDto, OutputTemplateDto, ParserConfigDto, PresetDto,
-    ProjectOverlayDto, TemplateOverlayDto,
+    CURRENT_SCHEMA_VERSION, DependencyExpansionConfigDto, DependencyExpansionOverlayDto,
+    FileFiltersDto, FileFiltersOverlayDto, FolderFiltersDto, FolderFiltersOverlayDto,
+    GlobalConfigDto, OutputTemplateDto, ParserConfigDto, PresetDto, ProjectOverlayDto,
+    TemplateOverlayDto, is_default_prompt_blocks,
 };
 
 pub(crate) fn global_dto_to_domain(
@@ -166,11 +169,20 @@ pub(crate) fn preset_dto_to_domain(
             folder_overrides: dto.folder_filters.folder_overrides,
             show_excluded_in_ui: dto.folder_filters.show_excluded_in_ui,
         },
+        dependencies: DependencyExpansionConfig {
+            enabled: dto.dependencies.enabled,
+            max_depth: dto.dependencies.max_depth,
+            direction: dto.dependencies.direction,
+            max_added_files: dto.dependencies.max_added_files,
+            render_mode: dto.dependencies.render_mode,
+            ui_behavior: dto.dependencies.ui_behavior,
+        },
         explicitly_allowed_secrets: dto.explicitly_allowed_secrets,
         max_depth: dto.max_depth,
         max_files: dto.max_files,
         large_file_threshold_bytes: dto.large_file_threshold_bytes,
         template: OutputTemplate {
+            pack_content_mode: dto.template.pack_content_mode,
             include_file_tree: dto.template.include_file_tree,
             system_prompt_preset: dto.template.system_prompt_preset,
             prompt_blocks: if dto.template.prompt_blocks.is_empty() {
@@ -218,11 +230,20 @@ pub(crate) fn preset_domain_to_dto(preset: &Preset) -> PresetDto {
             folder_overrides: preset.folder_filters.folder_overrides.clone(),
             show_excluded_in_ui: preset.folder_filters.show_excluded_in_ui,
         },
+        dependencies: DependencyExpansionConfigDto {
+            enabled: preset.dependencies.enabled,
+            max_depth: preset.dependencies.max_depth,
+            direction: preset.dependencies.direction,
+            max_added_files: preset.dependencies.max_added_files,
+            render_mode: preset.dependencies.render_mode,
+            ui_behavior: preset.dependencies.ui_behavior,
+        },
         explicitly_allowed_secrets: Vec::new(),
         max_depth: preset.max_depth,
         max_files: preset.max_files,
         large_file_threshold_bytes: preset.large_file_threshold_bytes,
         template: OutputTemplateDto {
+            pack_content_mode: preset.template.pack_content_mode,
             include_file_tree: preset.template.include_file_tree,
             system_prompt_preset: preset.template.system_prompt_preset,
             prompt_blocks: preset.template.prompt_blocks.clone(),
@@ -270,6 +291,18 @@ pub(crate) fn preset_domain_to_project_overlay_dto(preset: &Preset) -> ProjectOv
             show_excluded_in_ui: Some(preset.folder_filters.show_excluded_in_ui),
         })
     };
+    let dependencies_ov = if preset.dependencies == DependencyExpansionConfig::default() {
+        None
+    } else {
+        Some(DependencyExpansionOverlayDto {
+            enabled: Some(preset.dependencies.enabled),
+            max_depth: Some(preset.dependencies.max_depth),
+            direction: Some(preset.dependencies.direction),
+            max_added_files: Some(preset.dependencies.max_added_files),
+            render_mode: Some(preset.dependencies.render_mode),
+            ui_behavior: Some(preset.dependencies.ui_behavior),
+        })
+    };
     ProjectOverlayDto {
         schema_version: CURRENT_SCHEMA_VERSION,
         name: Some(preset.name.clone()),
@@ -282,14 +315,17 @@ pub(crate) fn preset_domain_to_project_overlay_dto(preset: &Preset) -> ProjectOv
         exclude_globs: Some(preset.exclude_globs.clone()),
         filters: filters_ov,
         folder_filters: folder_filters_ov,
+        dependencies: dependencies_ov,
         explicitly_allowed_secrets: Vec::new(),
         max_depth: Some(preset.max_depth),
         max_files: Some(preset.max_files),
         large_file_threshold_bytes: Some(preset.large_file_threshold_bytes),
         template: Some(TemplateOverlayDto {
+            pack_content_mode: Some(preset.template.pack_content_mode),
             include_file_tree: Some(preset.template.include_file_tree),
             system_prompt_preset: Some(preset.template.system_prompt_preset),
-            prompt_blocks: Some(preset.template.prompt_blocks.clone()),
+            prompt_blocks: (!is_default_prompt_blocks(&preset.template.prompt_blocks))
+                .then(|| preset.template.prompt_blocks.clone()),
             preamble: Some(preset.template.preamble.clone()),
             file_header_prefix: Some(preset.template.file_header_prefix.clone()),
             file_header_suffix: Some(preset.template.file_header_suffix.clone()),
@@ -339,6 +375,9 @@ pub(crate) fn apply_project_overlay(
     if let Some(ff_ov) = overlay.folder_filters {
         apply_folder_filters_overlay(&mut merged.folder_filters, ff_ov);
     }
+    if let Some(dep_ov) = overlay.dependencies {
+        apply_dependencies_overlay(&mut merged.dependencies, &dep_ov);
+    }
     if let Some(max_depth) = overlay.max_depth {
         merged.max_depth = max_depth;
     }
@@ -357,7 +396,34 @@ pub(crate) fn apply_project_overlay(
     sanitize_and_clamp_preset(merged, false, warnings)
 }
 
+fn apply_dependencies_overlay(
+    target: &mut DependencyExpansionConfig,
+    overlay: &DependencyExpansionOverlayDto,
+) {
+    if let Some(enabled) = overlay.enabled {
+        target.enabled = enabled;
+    }
+    if let Some(max_depth) = overlay.max_depth {
+        target.max_depth = max_depth;
+    }
+    if let Some(direction) = overlay.direction {
+        target.direction = direction;
+    }
+    if let Some(max_added_files) = overlay.max_added_files {
+        target.max_added_files = max_added_files;
+    }
+    if let Some(render_mode) = overlay.render_mode {
+        target.render_mode = render_mode;
+    }
+    if let Some(ui_behavior) = overlay.ui_behavior {
+        target.ui_behavior = ui_behavior;
+    }
+}
+
 fn apply_template_overlay(target: &mut OutputTemplate, overlay: TemplateOverlayDto) {
+    if let Some(pack_content_mode) = overlay.pack_content_mode {
+        target.pack_content_mode = pack_content_mode;
+    }
     if let Some(include_file_tree) = overlay.include_file_tree {
         target.include_file_tree = include_file_tree;
     }
@@ -430,6 +496,7 @@ pub(crate) fn sanitize_and_clamp_preset(
         });
         preset.large_file_threshold_bytes = clamped_threshold;
     }
+    clamp_dependency_config(&mut preset.dependencies, warnings);
     sanitize_template(&mut preset.template, warnings);
     normalize_glob_list(&mut preset.include_globs);
     normalize_glob_list(&mut preset.exclude_globs);
@@ -500,6 +567,31 @@ fn apply_folder_filters_overlay(target: &mut FolderFilters, overlay: FolderFilte
     }
     if let Some(show_ex) = overlay.show_excluded_in_ui {
         target.show_excluded_in_ui = show_ex;
+    }
+}
+
+fn clamp_dependency_config(
+    deps: &mut DependencyExpansionConfig,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let clamped_depth = deps.max_depth.clamp(MIN_ALLOWED_DEP_DEPTH, MAX_ALLOWED_DEP_DEPTH);
+    if clamped_depth != deps.max_depth {
+        warnings.push(ConfigWarning::ParameterClamped {
+            field: "dependencies.max_depth".to_owned(),
+            original: deps.max_depth.to_string(),
+            clamped_to: clamped_depth.to_string(),
+        });
+        deps.max_depth = clamped_depth;
+    }
+    let clamped_added =
+        deps.max_added_files.clamp(MIN_ALLOWED_DEP_ADDED_FILES, MAX_ALLOWED_DEP_ADDED_FILES);
+    if clamped_added != deps.max_added_files {
+        warnings.push(ConfigWarning::ParameterClamped {
+            field: "dependencies.max_added_files".to_owned(),
+            original: deps.max_added_files.to_string(),
+            clamped_to: clamped_added.to_string(),
+        });
+        deps.max_added_files = clamped_added;
     }
 }
 

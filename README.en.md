@@ -44,7 +44,7 @@ Every performance and safety claim is enforced by automated CI fitness functions
 | **Zero Secret Leaks (`SecretGuard`)** | Rule chain blocks `.env*`, SSH keys, certificates, and `PRIVATE KEY` content headers; strips secret unlock attempts from untrusted `.ctxpack.json` (Scenario A3). | `crates/core/src/packing/services/secret_guard.rs` |
 | **Zed-Grade 6-Stage Fuzzy Patcher** | Chain of `Exact` → `LineEnding` → `Trimmed` → `SyntaxNormalized` → `Ellipsis (...)` → `Sørensen–Dice Bigram Similarity` with strong boundary anchors. | `crates/apply/src/patching/fuzzy_matcher.rs` |
 | **Transactional Safety & `Sandbox`** | Blocks path traversal (`../`, `C:\`, UNC, NTFS ADS, external symlinks), writes via temp file + `sync_all` + atomic `rename`, and supports 1-click **Undo** from `.ctxpack/backups/`. | `crates/apply/tests/proptest_invariants.rs` (1,500 `proptest` fuzzing cases) |
-| **120 FPS GPU Interface (`GPUI`)** | Virtualized 50,000-file tree (`FlatTreeProjection`, `< 0.5 ms` directory checkbox toggle) and zero-allocation viewport slicing for multi-MB text (`VirtualTextBuffer`). | `crates/ui/tests/ui_state_and_projections.rs` |
+| **120 FPS GPU Interface (`GPUI`)** | Virtualized 50,000-file tree (`FlatTreeProjection`, `< 0.5 ms` directory checkbox toggle) and zero-allocation viewport slicing for multi-MB text (`VirtualTextBuffer`). | `crates/ui/tests/ui_state_and_projections.rs`, `crates/ui/tests/ui_allocations.rs` (zero hot-path allocations) |
 
 ---
 
@@ -52,11 +52,15 @@ Every performance and safety claim is enforced by automated CI fitness functions
 
 ### Module A — Context Packing (`packing`)
 - [x] Full hierarchical `.gitignore` and `.ignore` support + automatic pruning of heavy directories (`node_modules`, `target`, `.git`, `dist`, `build`, `.venv`).
-- [x] 3-layer cascading configuration: `Built-in Defaults` → Global user profile → Project `.ctxpack.json` (with automatic `v0 → v1` schema migration and `1 MB` file size guard).
+- [x] 3-layer cascading configuration: `Built-in Defaults` → Global user profile → Project `.ctxpack.json` (with automatic `v0 → v3` schema migration and `1 MB` file size guard).
 - [x] Language-aware streaming code minification (single-line collapse for Rust/TS/Go/C++ and indentation-preserving comment stripping for Python/YAML/Shell/TOML).
 - [x] On-the-fly AVX2/SIMD `CRLF → LF` line-ending normalization with zero intermediate allocations.
 - [x] Multi-volume splitting (`Chunker`: Single volume / `512 KB` / `1 MB` / `2 MB`) without splitting individual files.
 - [x] Optional `=== PROJECT TREE ===` ASCII header and real-time byte, line, and token estimation.
+- [x] Four packaging modes (`PackContentMode`): prompts only, tree only (no file reads), signatures, and full content.
+- [x] **Dependency Graph & Auto-Expansion**: import analysis for Rust, JS/TS (with `tsconfig` path aliases), C#, Python, and Go plus a BFS closure over `outgoing / incoming / both` with bounded depth (1–8) and file budget (1–200). Auto-expanded nodes carry a `DEP` badge, and unchecking a primary file removes only the auto-dependencies nothing else needs.
+- [x] **Signature Skeletonizer**: a zero-allocation lexer collapses function bodies down to signatures and type declarations for Rust, C#, Java/Kotlin, JS/TS(X), Go, C++, and Python (`SignaturesOnly` mode).
+- [x] **`=== REQUEST FILES ===` Protocol**: the model can request missing files instead of guessing them; replies resolve by exact path, case-insensitive match, directory expansion, and unique suffix, always pass `SecretGuard` and the sandbox, and ambiguous or blocked paths surface as separate modal sections.
 
 ### Module B — Change Applying (`applying`)
 - [x] Multi-format parser chain (`FORMAT_EXTRACTOR_CHAIN`): canonical `=== FILE: ... ===` blocks, Markdown fenced blocks with heading or first-line comment paths (`// filepath: ...`), `<<<<<<< SEARCH ... >>>>>>> REPLACE` blocks, `Unified Diff` patches (`--- a/... +++ b/...`), and file creation/deletion directives (`=== CREATE FILE: ... ===`, `=== DELETE FILE: ... ===`).
@@ -117,9 +121,13 @@ cargo build --release --locked --package app
 # Launch GPUI desktop application (via cargo alias `r`)
 cargo r
 
-# Run DDD architectural fitness tests and zero-reallocation heap check (dhat)
+# Run DDD architectural fitness tests and heap allocation checks (dhat)
 cargo test --package app --test architecture
 cargo test --release --package scanner --test heap_allocations -- --test-threads=1
+cargo test --release --package ui --test ui_allocations
+
+# Full local pre-flight: fmt, clippy -D warnings, deny, architecture, tests, dhat, proptest
+check_quality.bat
 ```
 
 ---

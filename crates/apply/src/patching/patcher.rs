@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use core::applying::aggregates::apply_plan::FileOperation;
@@ -30,8 +31,7 @@ pub struct PatchedOutcome {
 
 type BlockMatcherFn = fn(&str, &str, &str, LineEnding) -> Option<String>;
 
-const SEARCH_REPLACE_MATCHER_CHAIN: &[BlockMatcherFn] = &[
-    try_exact_replace,
+const SEARCH_REPLACE_FALLBACK_CHAIN: &[BlockMatcherFn] = &[
     try_line_ending_normalized_replace,
     try_idempotent_already_applied,
     try_trimmed_subsequence_replace,
@@ -210,7 +210,7 @@ fn apply_search_replace_blocks(
     blocks: &[SearchReplaceBlock],
     line_ending: LineEnding,
 ) -> (String, PatchResolutionStatus) {
-    apply_search_replace_with_chain(original, blocks, line_ending, SEARCH_REPLACE_MATCHER_CHAIN)
+    apply_search_replace_with_chain(original, blocks, line_ending, SEARCH_REPLACE_FALLBACK_CHAIN)
 }
 
 fn apply_search_replace_with_chain(
@@ -229,6 +229,10 @@ fn apply_search_replace_with_chain(
             } else if !working.contains(&block.replace) {
                 working.push_str(&block.replace);
             }
+            continue;
+        }
+        if let Some(pos) = working.find(&block.search) {
+            working.replace_range(pos..pos + block.search.len(), &block.replace);
             continue;
         }
         let mut matched = false;
@@ -250,22 +254,6 @@ fn apply_search_replace_with_chain(
         PatchResolutionStatus::Ready
     };
     (working, status)
-}
-
-fn try_exact_replace(
-    working: &str,
-    search: &str,
-    replace: &str,
-    _target_ending: LineEnding,
-) -> Option<String> {
-    let pos = working.find(search)?;
-    let mut updated = String::with_capacity(
-        working.len().saturating_sub(search.len()).saturating_add(replace.len()),
-    );
-    updated.push_str(working.get(..pos).unwrap_or(""));
-    updated.push_str(replace);
-    updated.push_str(working.get(pos + search.len()..).unwrap_or(""));
-    Some(updated)
 }
 
 fn try_line_ending_normalized_replace(
@@ -299,16 +287,29 @@ fn try_idempotent_already_applied(
     if trimmed_rep.is_empty() {
         return None;
     }
-    let norm_rep = trimmed_rep.replace("\r\n", "\n");
-    if norm_rep.lines().count() < 2 && norm_rep.len() < 24 {
+    let norm_rep: Cow<'_, str> = if trimmed_rep.contains('\r') {
+        Cow::Owned(trimmed_rep.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(trimmed_rep)
+    };
+    if norm_rep.len() < 24 && !norm_rep.contains('\n') {
         return None;
     }
-    let norm_search = search.trim().replace("\r\n", "\n");
-    if norm_search.contains(&norm_rep) {
+    let trimmed_search = search.trim();
+    let norm_search: Cow<'_, str> = if trimmed_search.contains('\r') {
+        Cow::Owned(trimmed_search.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(trimmed_search)
+    };
+    if norm_search.contains(norm_rep.as_ref()) {
         return None;
     }
-    let norm_work = working.replace("\r\n", "\n");
-    if norm_work.contains(&norm_rep) {
+    let norm_work: Cow<'_, str> = if working.contains('\r') {
+        Cow::Owned(working.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(working)
+    };
+    if norm_work.contains(norm_rep.as_ref()) {
         return Some(working.to_owned());
     }
     None

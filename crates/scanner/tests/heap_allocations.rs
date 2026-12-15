@@ -9,6 +9,15 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+/// `dhat` собирает статистику по всему процессу, а `cargo test` запускает тесты одного бинаря
+/// параллельно. Мьютекс сериализует профилирующий тест с соседним, чтобы замер не ловил
+/// аллокации чужого теста (иначе `total_blocks == 0` на старте не выполняется).
+static PROFILER_SERIAL: Mutex<()> = Mutex::new(());
+
+fn lock_profiler() -> std::sync::MutexGuard<'static, ()> {
+    PROFILER_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 use std::fs;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -18,10 +27,10 @@ use core::packing::services::chunker::Chunker;
 use core::packing::services::pack_service::PackService;
 use core::packing::services::secret_guard::SecretGuard;
 use core::preset::models::preset::{FolderOverrideMode, Preset};
-use core::preset::models::template::OutputTemplate;
+use core::preset::models::template::{OutputTemplate, PackContentMode};
 use core::shared_kernel::execution::cancel_token::CancelToken;
 use core::shared_kernel::fs::file_kind::FileKind;
-use scanner::{CompiledFilterPlan, FolderWalkVerdict, IgnoreFileScanner};
+use scanner::{CodeSkeletonizer, CompiledFilterPlan, FolderWalkVerdict, IgnoreFileScanner};
 use tempfile::TempDir;
 
 #[derive(Debug, Default)]
@@ -38,6 +47,8 @@ impl ClipboardPort for MockClipboard {
 
 #[test]
 fn test_all_allocation_invariants_and_wall_clock_budget() {
+    let _serial = lock_profiler();
+
     // Подготавливаем входные данные ДО включения профайлера кучи:
     let line_40b = "pub fn calc(x: u64) -> u64 { x ^ 0x55 }\n"; // ровно 40 байт
     let line_crlf = "pub fn calc(x: u64) -> u64 {\r\n    x ^ 0x55\r\n}\r\n";
@@ -62,6 +73,8 @@ fn test_all_allocation_invariants_and_wall_clock_budget() {
         (0..1_000).map(|i| (format!("win/file_{i}.rs"), chunk_crlf.clone())).collect();
 
     let canonical_tpl = OutputTemplate::canonical();
+    let sig_tpl =
+        OutputTemplate::canonical().with_pack_content_mode(PackContentMode::SignaturesOnly);
 
     let mut filter_preset = Preset::default();
     filter_preset.filters.include_extensions = vec!["rs".to_owned(), "ts".to_owned()];
@@ -131,8 +144,25 @@ fn test_all_allocation_invariants_and_wall_clock_budget() {
         let chunks = Chunker::pack_into_chunks(&files_1000_x_4kb, &canonical_tpl, false, false);
         let after_chunk = dhat::HeapStats::get();
         assert_eq!(chunks.len(), 1);
+        let full_chunk_len = chunks[0].content.len();
         dhat::assert_eq!(after_chunk.total_blocks - before_chunk.total_blocks, 2);
         drop(chunks);
+
+        // 1.7b. Режим `SignaturesOnly` через `CodeSkeletonizer`: строго 2 блока (1 String + 1 Vec), 0 аллокаций в лексере
+        let skeletonizer = CodeSkeletonizer::new();
+        let before_sig = dhat::HeapStats::get();
+        let sig_chunks = Chunker::pack_into_chunks_with_skeletonizer(
+            &files_1000_x_4kb,
+            &sig_tpl,
+            false,
+            false,
+            &skeletonizer,
+        );
+        let after_sig = dhat::HeapStats::get();
+        assert_eq!(sig_chunks.len(), 1);
+        assert!(sig_chunks[0].content.len() < full_chunk_len);
+        dhat::assert_eq!(after_sig.total_blocks - before_sig.total_blocks, 2);
+        drop(sig_chunks);
 
         // 1.8. Повторные вызовы в долгоживущем GUI (5 циклов подряд): 0 утечек
         for _ in 0..5 {
@@ -144,15 +174,14 @@ fn test_all_allocation_invariants_and_wall_clock_budget() {
         dhat::assert_eq!(end_stats.curr_bytes, 0);
     }
 
-    // ========================================================================
-    // ЧАСТЬ 2: МНОГОПОТОЧНЫЙ СКВОЗНОЙ ТЕСТ С ДИСКА (`PackService` + `SecretGuard` < 1 СЕК)
-    // ========================================================================
+    verify_disk_pack_wall_clock_budget(&chunk_4kb);
+}
+
+fn verify_disk_pack_wall_clock_budget(chunk_4kb: &str) {
     let temp_dir = TempDir::new().unwrap();
     let root = temp_dir.path();
     fs::write(root.join(".gitignore"), "node_modules/\n*.bin\n").unwrap();
 
-    // `corrupted.bin` отсекается через `.gitignore` (`require_git(false)`),
-    // а `disguised_binary.rs` отсекается на Фазе 2 по `NUL`-байту в первых 8 КБ:
     fs::write(root.join("corrupted.bin"), b"ELF\x00\x01\x02\x03").unwrap();
     fs::write(root.join("disguised_binary.rs"), b"fn main() {}\x00binary_tail").unwrap();
     fs::write(root.join(".env.production"), "DATABASE_URL=postgres://secret\n").unwrap();
@@ -165,7 +194,7 @@ fn test_all_allocation_invariants_and_wall_clock_budget() {
     let src_dir = root.join("src");
     fs::create_dir_all(&src_dir).unwrap();
     for i in 0..1_000 {
-        fs::write(src_dir.join(format!("mod_{i}.rs")), &chunk_4kb).unwrap();
+        fs::write(src_dir.join(format!("mod_{i}.rs")), chunk_4kb).unwrap();
     }
 
     let service = PackService::new(IgnoreFileScanner::new(), MockClipboard::default());
@@ -196,6 +225,9 @@ fn test_all_allocation_invariants_and_wall_clock_budget() {
 
 #[test]
 fn test_first_class_folder_pruning_and_transparent_ancestor_transit_edge_cases() {
+    // Не аллоцируем во время активного `dhat`-окна соседнего теста.
+    let _serial = lock_profiler();
+
     let temp = TempDir::new().unwrap();
     let root = temp.path();
 

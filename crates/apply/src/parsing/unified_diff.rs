@@ -127,6 +127,11 @@ fn flush_hunk(
         return;
     }
 
+    if let Some(last) = files.last_mut().filter(|f| f.rel_path == target_path) {
+        last.is_deleted |= is_deleted;
+        last.hunks.push(hunk);
+        return;
+    }
     if let Some(existing) = files.iter_mut().find(|f| f.rel_path == target_path) {
         existing.is_deleted |= is_deleted;
         existing.hunks.push(hunk);

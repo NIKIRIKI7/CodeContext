@@ -19,14 +19,19 @@ use core::system::ports::ipc::{
     IpcCommand, MAX_IPC_FRAME_BYTES, PrimaryElectionResult, SingleInstanceIpcPort,
 };
 use core::system::ports::shell::{ShellIntegrationPort, ShellMenuConfig};
+use core::system::ports::updater::{
+    EMBEDDED_RELEASE_PUBLIC_KEY_HEX, ReleaseArtifact, ReleaseManifest, SemanticVersion,
+    UpdateChannel, select_best_release,
+};
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{AllocProfiler, Bencher};
 use platform::{
     InMemoryClipboard, IpcEndpointConfig, SystemGlobalHotkey, SystemSingleInstanceIpc,
     WindowsShellImp, build_linux_xdg_manifest, build_macos_workflow_manifest,
-    build_windows_registry_manifest, decode_ipc_frame, decode_ipc_frame_ref,
+    build_windows_registry_manifest, compute_sha256_hex, decode_ipc_frame, decode_ipc_frame_ref,
     decode_ipc_json_fallback, encode_ipc_frame, encode_ipc_json_fallback,
-    resolve_headless_target_path, sanitize_explorer_path_arg, to_native_hotkey,
+    parse_forge_releases_tags, resolve_headless_target_path, sanitize_explorer_path_arg,
+    sign_release_payload, to_native_hotkey, verify_payload_integrity,
 };
 use scanner::IgnoreFileScanner;
 use tempfile::TempDir;
@@ -41,14 +46,14 @@ fn main() {
 }
 
 // 1. Главный продуктовый SLA Сценария A1: холодный запуск Headless-упаковки 4 МБ в буфер обмена.
-#[divan::bench(sample_count = 30)]
+#[divan::bench(sample_count = 15)]
 fn bench_1_headless_cold_to_clipboard_4mb(bencher: Bencher) {
     let temp = TempDir::new().unwrap();
     let global_cfg = temp.path().join("global/config.json");
     let root = temp.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
-    fs::write(root.join(PROJECT_CONFIG_FILE_NAME), r#"{"schema_version": 1}"#).unwrap();
+    fs::write(root.join(PROJECT_CONFIG_FILE_NAME), r#"{"schema_version": 3}"#).unwrap();
 
     let chunk_4kb =
         "pub fn fast(x: u64) -> u64 { x.wrapping_mul(0x517cc1b727220a95) }\n".repeat(62);
@@ -236,7 +241,7 @@ fn bench_7_ipc_real_os_socket_roundtrip(bencher: Bencher) {
 }
 
 // 8. Скорость холодного арбитража Primary-инстанса и восстановления после мёртвого сокета.
-#[divan::bench(args = ["clean_primary_start", "stale_socket_recovery"], sample_count = 30)]
+#[divan::bench(args = ["clean_primary_start", "stale_socket_recovery"], sample_count = 15)]
 fn bench_8_ipc_election_and_stale_recovery(bencher: Bencher, mode: &str) {
     let temp = TempDir::new().unwrap();
 
@@ -263,5 +268,42 @@ fn bench_9_hotkey_state_machine_rebind(bencher: Bencher) {
         let s2 = hotkey.rebind_str(divan::black_box("Ctrl+Shift+C")).unwrap();
         assert!(s1.is_active() && s2.is_active());
         divan::black_box(hotkey.status())
+    });
+}
+
+// 10. Криптографическая проверка SHA-256, подписи релиза и разбор JSON-тегов автообновления.
+#[divan::bench(sample_count = 50)]
+fn bench_10_updater_sha256_signature_and_manifest_parse(bencher: Bencher) {
+    let payload = vec![0x5a_u8; 65_536];
+    let ver = SemanticVersion::new(0, 3, 0);
+    let target = "x86_64-pc-windows-msvc";
+    let sha = compute_sha256_hex(&payload);
+    let sig = sign_release_payload(&ver, target, &sha, EMBEDDED_RELEASE_PUBLIC_KEY_HEX);
+    let artifact = ReleaseArtifact {
+        target: target.to_owned(),
+        url: String::new(),
+        sha256: sha,
+        signature: sig,
+    };
+    let github_json = concat!(
+        "[{\"tag_name\":\"v0.2.0\"},{\"tag_name\":\"v0.3.0-beta.1\"},",
+        "{\"tag_name\":\"v0.3.0\"},{\"tag_name\":\"v0.3.1-alpha.2\"}]"
+    );
+    let current = SemanticVersion::new(0, 2, 0);
+
+    bencher.counter(BytesCount::new(payload.len())).bench_local(|| {
+        verify_payload_integrity(
+            divan::black_box(&payload),
+            &artifact,
+            &ver,
+            EMBEDDED_RELEASE_PUBLIC_KEY_HEX,
+        )
+        .unwrap();
+        let manifests: Vec<ReleaseManifest> =
+            parse_forge_releases_tags(divan::black_box(github_json));
+        let best_ver =
+            select_best_release(&manifests, &current, UpdateChannel::Stable).map(|m| m.version);
+        assert!(best_ver.is_some());
+        divan::black_box(best_ver)
     });
 }

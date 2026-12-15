@@ -232,6 +232,11 @@ fn push_search_replace_block(
     is_truncated: bool,
 ) {
     let block = SearchReplaceBlock::new(search.to_owned(), replace.to_owned());
+    if let Some(last) = files.last_mut().filter(|f| f.rel_path == rel_path) {
+        last.blocks.push(block);
+        last.is_truncated |= is_truncated;
+        return;
+    }
     if let Some(existing) = files.iter_mut().find(|f| f.rel_path == rel_path) {
         existing.blocks.push(block);
         existing.is_truncated |= is_truncated;

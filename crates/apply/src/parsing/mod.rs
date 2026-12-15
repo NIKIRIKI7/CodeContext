@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,12 +31,23 @@ pub use unified_diff::ParsedUnifiedDiffFile;
 #[derive(Debug, Default)]
 struct PlanOperationsCollector {
     ops: Vec<(String, FileOperation, bool)>,
+    seen_hashes: HashSet<u64>,
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 impl PlanOperationsCollector {
     #[inline]
     fn with_capacity(cap: usize) -> Self {
-        Self { ops: Vec::with_capacity(cap) }
+        Self { ops: Vec::with_capacity(cap), seen_hashes: HashSet::with_capacity(cap) }
     }
 
     #[inline]
@@ -44,13 +56,11 @@ impl PlanOperationsCollector {
     }
 
     #[inline]
-    fn contains_path(&self, rel_path: &str) -> bool {
-        self.ops.iter().any(|(existing, _, _)| existing == rel_path)
-    }
-
-    #[inline]
     fn push_if_absent(&mut self, rel_path: String, op: FileOperation, is_truncated: bool) {
-        if !self.contains_path(&rel_path) {
+        let hash = fnv1a_64(rel_path.as_bytes());
+        if self.seen_hashes.insert(hash)
+            || !self.ops.iter().any(|(existing, _, _)| existing == &rel_path)
+        {
             self.ops.push((rel_path, op, is_truncated));
         }
     }

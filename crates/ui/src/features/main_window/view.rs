@@ -442,6 +442,7 @@ impl MainWindowView {
             is_regex_focused,
             is_prompt_open,
             is_prompt_focused,
+            is_request_open,
         ) = {
             let ps = self.packer_state.read(cx);
             (
@@ -451,8 +452,19 @@ impl MainWindowView {
                 ps.is_regex_input_focused(),
                 ps.is_prompt_modal_open(),
                 ps.is_prompt_input_focused(),
+                ps.is_request_modal_open(),
             )
         };
+        if is_request_open {
+            if key.eq_ignore_ascii_case("escape") {
+                self.packer_state.update(cx, |p, cx| {
+                    p.set_request_modal_open(false);
+                    cx.notify();
+                });
+                return true;
+            }
+            return false;
+        }
         if is_prompt_open {
             if key.eq_ignore_ascii_case("escape") {
                 self.packer_state.update(cx, |p, cx| {
@@ -746,10 +758,8 @@ impl MainWindowView {
     }
 
     fn paste_clipboard_into_applier(&self, cx: &mut Context<Self>) {
-        let clip_str = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .filter(|t| !t.is_empty());
+        let clip_str =
+            cx.read_from_clipboard().and_then(|item| item.text()).filter(|t| !t.is_empty());
         self.state.update(cx, |s, cx| {
             s.set_active_tab(WorkspaceTab::ChangeApplier);
             cx.notify();
@@ -871,8 +881,13 @@ impl MainWindowView {
         let labels = locale.labels();
         let submenu_open = self.state.read(cx).is_recent_submenu_open();
         let packer_snap = self.packer_state.read(cx);
-        let recent_paths = packer_snap.resolved_config().global_config.recent_projects.clone();
-        let active_path = packer_snap.project_root().map(|p| p.display().to_string());
+        let mut recent_paths = packer_snap.resolved_config().global_config.recent_projects.clone();
+        if recent_paths.is_empty() {
+            recent_paths = self.container.preset_service().load_global_config().recent_projects;
+        }
+        let active_path = packer_snap.project_root().map(|p| {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string()
+        });
 
         let packer_sel = self.packer_state.clone();
         let applier_sel = self.applier_state.clone();
