@@ -8,6 +8,7 @@ use crate::features::context_packer::components::file_tree::{CreateEntryKind, Fi
 use crate::features::context_packer::components::live_preview::{
     LivePreviewComponent, LivePreviewProps,
 };
+use crate::features::context_packer::components::modals::request_modal::ContextRequestModalComponent;
 use crate::features::context_packer::components::rules_editor::RulesEditorComponent;
 use crate::features::context_packer::state::ContextPackerState;
 use crate::locale::{AppLocale, UiLabels};
@@ -91,8 +92,10 @@ impl Render for ContextPackerView {
         let ws = &snapshot.resolved_config().global_config.ui_chrome.workspace;
         let (show_footer, show_sizes, show_heatmap) =
             (ws.show_options_footer, ws.show_file_sizes, ws.show_size_heatmap);
+        let pack_content_mode = active_preset.template.pack_content_mode;
         let active_filters_count = snapshot.active_custom_filter_rules_count();
         let active_prompts_count = active_preset.template.active_prompt_blocks_count();
+        let auto_dep_count = snapshot.auto_dependency_count();
         let (split_ratio, is_resizing_split) =
             (snapshot.split_ratio(), snapshot.is_resizing_split());
         let filter_modal_props_opt =
@@ -100,6 +103,9 @@ impl Render for ContextPackerView {
         let prompt_modal_props_opt = snapshot
             .is_prompt_modal_open()
             .then(|| snapshot.build_system_prompt_modal_props(labels, theme));
+        let request_modal_props_opt = snapshot
+            .is_request_modal_open()
+            .then(|| snapshot.build_request_modal_props(labels, theme));
 
         let banner = self.build_warning_banner(banner_items);
         let file_tree = self
@@ -121,9 +127,10 @@ impl Render for ContextPackerView {
                 active_preset,
                 ui_status.filters_popover_open,
                 active_prompts_count,
+                auto_dep_count,
             )
         });
-        let live_preview = self.build_live_preview(preview_props);
+        let live_preview = self.build_live_preview(preview_props, pack_content_mode);
 
         let left_column = div()
             .size_full()
@@ -162,6 +169,10 @@ impl Render for ContextPackerView {
 
         if let Some(prompt_props) = prompt_modal_props_opt {
             root = root.child(self.build_system_prompt_modal(prompt_props));
+        }
+
+        if let Some(request_props) = request_modal_props_opt {
+            root = root.child(self.build_request_modal(request_props));
         }
 
         root
@@ -393,10 +404,12 @@ impl ContextPackerView {
         preset: core::preset::models::preset::Preset,
         popover_open: bool,
         active_prompts_count: usize,
+        auto_dep_count: usize,
     ) -> RulesEditorComponent {
         let labels = self.locale.labels();
         let theme = self.theme_variant.tokens();
         let state_rule = self.state.clone();
+        let state_dep = self.state.clone();
         let state_chunk = self.state.clone();
         let state_popover = self.state.clone();
         let state_open_prompts = self.state.clone();
@@ -405,9 +418,16 @@ impl ContextPackerView {
             .with_theme(theme)
             .with_popover_open(popover_open)
             .with_prompts_count(active_prompts_count)
+            .with_auto_dep_count(auto_dep_count)
             .on_toggle_rule(move |kind, _win, cx| {
                 state_rule.update(cx, |s, cx| {
                     s.toggle_rule(kind);
+                    cx.notify();
+                });
+            })
+            .on_dependency_action(move |action, _win, cx| {
+                state_dep.update(cx, |s, cx| {
+                    s.apply_dependency_config_action(action);
                     cx.notify();
                 });
             })
@@ -431,16 +451,94 @@ impl ContextPackerView {
             })
     }
 
-    fn build_live_preview(&self, props: LivePreviewProps) -> LivePreviewComponent {
+    fn build_request_modal(
+        &self,
+        props: crate::features::context_packer::components::modals::request_modal::ContextRequestModalProps,
+    ) -> ContextRequestModalComponent {
+        let state_paste = self.state.clone();
+        let state_clear = self.state.clone();
+        let state_strategy = self.state.clone();
+        let state_ambig = self.state.clone();
+        let state_apply_only = self.state.clone();
+        let state_apply_copy = self.state.clone();
+        let state_close = self.state.clone();
+
+        ContextRequestModalComponent::new(props)
+            .on_paste_clipboard(move |_ev, _win, cx| {
+                let clip_str =
+                    cx.read_from_clipboard().and_then(|item| item.text()).filter(|t| !t.is_empty());
+                state_paste.update(cx, |s, cx| {
+                    if let Some(text) = clip_str {
+                        s.set_request_raw_input(text);
+                    } else {
+                        s.load_request_from_clipboard();
+                    }
+                    cx.notify();
+                });
+            })
+            .on_clear_input(move |_ev, _win, cx| {
+                state_clear.update(cx, |s, cx| {
+                    s.clear_request_input();
+                    cx.notify();
+                });
+            })
+            .on_select_strategy(move |strategy, _win, cx| {
+                state_strategy.update(cx, |s, cx| {
+                    s.set_request_strategy(strategy);
+                    cx.notify();
+                });
+            })
+            .on_toggle_ambiguous_choice(move |raw_q, cand, _win, cx| {
+                let q_owned = raw_q.to_owned();
+                let c_owned = cand.to_owned();
+                state_ambig.update(cx, |s, cx| {
+                    s.toggle_request_ambiguous_choice(&q_owned, &c_owned);
+                    cx.notify();
+                });
+            })
+            .on_apply_only(move |_ev, _win, cx| {
+                state_apply_only.update(cx, |s, cx| {
+                    let _ = s.apply_context_request(false);
+                    cx.notify();
+                });
+            })
+            .on_apply_and_copy(move |_ev, _win, cx| {
+                let mut copied_text_opt: Option<String> = None;
+                state_apply_copy.update(cx, |s, cx| {
+                    if s.apply_context_request(true) > 0 {
+                        copied_text_opt = Some(s.preview_buffer().as_str().to_owned());
+                    }
+                    cx.notify();
+                });
+                if let Some(text) = copied_text_opt {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            })
+            .on_close(move |_ev, _win, cx| {
+                state_close.update(cx, |s, cx| {
+                    s.set_request_modal_open(false);
+                    cx.notify();
+                });
+            })
+    }
+
+    fn build_live_preview(
+        &self,
+        props: LivePreviewProps,
+        pack_content_mode: core::preset::models::template::PackContentMode,
+    ) -> LivePreviewComponent {
         let state_chunk = self.state.clone();
         let state_sel_line = self.state.clone();
         let state_commit_line = self.state.clone();
         let state_cancel_line = self.state.clone();
+        let state_pack_mode = self.state.clone();
+        let state_open_request = self.state.clone();
         let state_prompt = self.state.clone();
         let state_open_meta = self.state.clone();
         let state_copy = self.state.clone();
 
         LivePreviewComponent::new(props)
+            .with_pack_content_mode(pack_content_mode)
             .track_scroll(self.preview_scroll_handle.clone())
             .on_line_editing(
                 move |line_idx, _win, cx| {
@@ -465,6 +563,18 @@ impl ContextPackerView {
             .on_select_chunk(move |idx, _win, cx| {
                 state_chunk.update(cx, |s, cx| {
                     s.select_chunk(idx);
+                    cx.notify();
+                });
+            })
+            .on_select_pack_mode(move |mode, _win, cx| {
+                state_pack_mode.update(cx, |s, cx| {
+                    s.set_pack_content_mode(mode);
+                    cx.notify();
+                });
+            })
+            .on_open_request_modal(move |_ev, _win, cx| {
+                state_open_request.update(cx, |s, cx| {
+                    s.set_request_modal_open(true);
                     cx.notify();
                 });
             })

@@ -552,6 +552,16 @@ impl MainWindowView {
         primary_mod: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.packer_state.read(cx).is_request_modal_open() {
+            if key.eq_ignore_ascii_case("escape") {
+                self.packer_state.update(cx, |p, cx| {
+                    p.set_request_modal_open(false);
+                    cx.notify();
+                });
+                return true;
+            }
+            return false;
+        }
         if self.packer_state.read(cx).is_prompt_modal_open() {
             return self.handle_prompt_modal_keys(event, key, primary_mod, cx);
         }

@@ -24,7 +24,9 @@ use platform::{
     InMemoryClipboard, SystemClipboard, SystemGlobalHotkey, SystemPluginHost,
     SystemShellIntegration, SystemSingleInstanceIpc, SystemUpdater,
 };
-use scanner::{IgnoreFileScanner, is_valid_regex_pattern};
+use scanner::{
+    CodeDependencyAnalyzer, CodeSkeletonizer, IgnoreFileScanner, is_valid_regex_pattern,
+};
 
 #[derive(Debug, Clone)]
 pub enum ClipboardAdapter {
@@ -173,12 +175,19 @@ impl AppContainerBuilder {
         let updater = self.updater.unwrap_or_default();
         let plugin_host = self.plugin_host.unwrap_or_default();
         let scanner = IgnoreFileScanner::new();
+        let skeletonizer = CodeSkeletonizer::new();
+        let dep_analyzer = CodeDependencyAnalyzer::new();
         let applier = ResponseApplier::new();
         let telemetry = Arc::new(TelemetryLog::new());
         telemetry.record_info("system", "init_container", "DI container initialized");
 
         AppContainer {
-            pack_service: Arc::new(PackService::new(scanner, clipboard.clone())),
+            pack_service: Arc::new(PackService::with_analyzers(
+                scanner,
+                clipboard.clone(),
+                skeletonizer,
+                dep_analyzer,
+            )),
             preset_service: Arc::new(PresetService::new(config_loader)),
             apply_service: Arc::new(ApplyService::new(applier)),
             telemetry,
@@ -194,7 +203,9 @@ impl AppContainerBuilder {
 
 #[derive(Debug, Clone)]
 pub struct AppContainer {
-    pack_service: Arc<PackService<IgnoreFileScanner, ClipboardAdapter>>,
+    pack_service: Arc<
+        PackService<IgnoreFileScanner, ClipboardAdapter, CodeSkeletonizer, CodeDependencyAnalyzer>,
+    >,
     preset_service: Arc<PresetService<LayeredConfigLoader>>,
     apply_service: Arc<ApplyService<ResponseApplier>>,
     telemetry: Arc<TelemetryLog>,
@@ -239,12 +250,19 @@ impl AppContainer {
     }
 
     #[inline]
-    pub fn pack_service(&self) -> &PackService<IgnoreFileScanner, ClipboardAdapter> {
+    pub fn pack_service(
+        &self,
+    ) -> &PackService<IgnoreFileScanner, ClipboardAdapter, CodeSkeletonizer, CodeDependencyAnalyzer>
+    {
         &self.pack_service
     }
 
     #[inline]
-    pub fn pack_service_arc(&self) -> Arc<PackService<IgnoreFileScanner, ClipboardAdapter>> {
+    pub fn pack_service_arc(
+        &self,
+    ) -> Arc<
+        PackService<IgnoreFileScanner, ClipboardAdapter, CodeSkeletonizer, CodeDependencyAnalyzer>,
+    > {
         Arc::clone(&self.pack_service)
     }
 

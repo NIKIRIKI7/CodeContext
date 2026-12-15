@@ -11,5 +11,13 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+divan.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "core_throughput"
+harness = false
+
 [package.metadata.cargo-machete]
 ignored = ["serde", "thiserror"]

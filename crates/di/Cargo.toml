@@ -16,5 +16,13 @@ platform.workspace = true
 gpui.workspace = true
 anyhow.workspace = true
 
+[dev-dependencies]
+divan.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "di_throughput"
+harness = false
+
 [package.metadata.cargo-machete]
 ignored = ["core", "config", "scanner", "apply", "platform", "gpui", "anyhow"]

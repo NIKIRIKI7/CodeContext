@@ -157,6 +157,7 @@ jobs:
           cargo test --package app --test architecture --target ${{ matrix.target }}
           cargo nextest run --workspace --release --target ${{ matrix.target }}
           cargo test --release --target ${{ matrix.target }} --package scanner --test heap_allocations -- --test-threads=1
+          cargo test --release --target ${{ matrix.target }} --package ui --test ui_allocations
 
       - name: Compile maximally optimized release binary (PGO + Fat LTO + CGU=1)
         shell: bash

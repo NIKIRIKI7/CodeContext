@@ -1,4 +1,5 @@
-use crate::preset::models::template::OutputTemplate;
+use crate::packing::ports::analyzer::{CodeSkeletonPort, PassthroughSkeletonizer, SkeletonSink};
+use crate::preset::models::template::{OutputTemplate, PackContentMode};
 use crate::shared_kernel::fs::file_kind::{CommentStyle, FileKind, MinifyStyle};
 
 const TREE_HEADER_OPEN: &str = concat!("=== ", "PROJECT TREE ===\n");
@@ -75,6 +76,18 @@ impl TextSink for PlainTextSink<'_> {
     }
 }
 
+impl SkeletonSink for PlainTextSink<'_> {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        self.out.push_str(s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        self.out.push(ch);
+    }
+}
+
 #[derive(Debug)]
 pub struct LfNormalizingSink<'a, S> {
     inner: &'a mut S,
@@ -90,6 +103,10 @@ impl<'a, S: TextSink> LfNormalizingSink<'a, S> {
 impl<S: TextSink> TextSink for LfNormalizingSink<'_, S> {
     #[inline]
     fn push_str(&mut self, s: &str) {
+        if !s.contains('\r') {
+            self.inner.push_str(s);
+            return;
+        }
         for chunk in s.split('\r') {
             self.inner.push_str(chunk);
         }
@@ -100,6 +117,18 @@ impl<S: TextSink> TextSink for LfNormalizingSink<'_, S> {
         if ch != '\r' {
             self.inner.push_char(ch);
         }
+    }
+}
+
+impl<S: TextSink> SkeletonSink for LfNormalizingSink<'_, S> {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        TextSink::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        TextSink::push_char(self, ch);
     }
 }
 
@@ -138,6 +167,20 @@ impl TemplateEngine {
     }
 
     #[inline]
+    pub fn format_prompts_only_preallocated(template: &OutputTemplate) -> String {
+        let effective_preamble = template.effective_preamble();
+        let capacity = effective_preamble.len() + template.postamble.len();
+        let mut output = String::with_capacity(capacity);
+        if !effective_preamble.is_empty() {
+            output.push_str(effective_preamble);
+        }
+        if !template.postamble.is_empty() {
+            output.push_str(&template.postamble);
+        }
+        output
+    }
+
+    #[inline]
     pub fn calculate_exact_capacity<P, C>(
         files: &[(P, C)],
         template: &OutputTemplate,
@@ -147,17 +190,37 @@ impl TemplateEngine {
         P: AsRef<str>,
         C: AsRef<str>,
     {
-        let tree_len = if include_tree_in_this_chunk && template.include_file_tree {
-            Self::calculate_tree_header_len(files)
-        } else {
-            0
-        };
-        let fixed_marker_len = template.fixed_marker_bytes_per_file();
-        let files_len: usize = files
-            .iter()
-            .map(|(path, content)| path.as_ref().len() + content.as_ref().len() + fixed_marker_len)
-            .sum();
-        template.effective_preamble().len() + tree_len + files_len + template.postamble.len()
+        match template.pack_content_mode {
+            PackContentMode::PromptsOnly => {
+                template.effective_preamble().len() + template.postamble.len()
+            }
+            PackContentMode::TreeOnly => {
+                let tree_len = if include_tree_in_this_chunk {
+                    Self::calculate_tree_header_len(files)
+                } else {
+                    0
+                };
+                template.effective_preamble().len() + tree_len + template.postamble.len()
+            }
+            PackContentMode::SignaturesOnly | PackContentMode::Full => {
+                let tree_len = if include_tree_in_this_chunk && template.include_file_tree {
+                    Self::calculate_tree_header_len(files)
+                } else {
+                    0
+                };
+                let fixed_marker_len = template.fixed_marker_bytes_per_file();
+                let files_len: usize = files
+                    .iter()
+                    .map(|(path, content)| {
+                        path.as_ref().len() + content.as_ref().len() + fixed_marker_len
+                    })
+                    .sum();
+                template.effective_preamble().len()
+                    + tree_len
+                    + files_len
+                    + template.postamble.len()
+            }
+        }
     }
 
     #[inline]
@@ -172,6 +235,30 @@ impl TemplateEngine {
         P: AsRef<str>,
         C: AsRef<str>,
     {
+        Self::format_files_with_skeletonizer(
+            files,
+            template,
+            include_tree_in_this_chunk,
+            minify,
+            normalize_lf,
+            &PassthroughSkeletonizer,
+        )
+    }
+
+    #[inline]
+    pub fn format_files_with_skeletonizer<P, C, K>(
+        files: &[(P, C)],
+        template: &OutputTemplate,
+        include_tree_in_this_chunk: bool,
+        minify: bool,
+        normalize_lf: bool,
+        skeletonizer: &K,
+    ) -> String
+    where
+        P: AsRef<str>,
+        C: AsRef<str>,
+        K: CodeSkeletonPort,
+    {
         let capacity = Self::calculate_exact_capacity(files, template, include_tree_in_this_chunk);
         let mut output = String::with_capacity(capacity);
 
@@ -179,27 +266,198 @@ impl TemplateEngine {
         if !effective_preamble.is_empty() {
             output.push_str(effective_preamble);
         }
-        if include_tree_in_this_chunk && template.include_file_tree {
-            Self::append_tree_header(files, &mut output);
+
+        match template.pack_content_mode {
+            PackContentMode::PromptsOnly => {}
+            PackContentMode::TreeOnly => {
+                if include_tree_in_this_chunk {
+                    Self::append_tree_header(files, &mut output);
+                }
+            }
+            PackContentMode::SignaturesOnly => {
+                if include_tree_in_this_chunk && template.include_file_tree {
+                    Self::append_tree_header(files, &mut output);
+                }
+                for (path, content) in files {
+                    let path_str = path.as_ref();
+                    output.push_str(&template.file_header_prefix);
+                    output.push_str(path_str);
+                    output.push_str(&template.file_header_suffix);
+                    Self::append_skeleton_text(
+                        path_str,
+                        content.as_ref(),
+                        &mut output,
+                        normalize_lf,
+                        skeletonizer,
+                    );
+                    output.push_str(&template.file_footer);
+                }
+            }
+            PackContentMode::Full => {
+                if include_tree_in_this_chunk && template.include_file_tree {
+                    Self::append_tree_header(files, &mut output);
+                }
+                for (path, content) in files {
+                    let path_str = path.as_ref();
+                    output.push_str(&template.file_header_prefix);
+                    output.push_str(path_str);
+                    output.push_str(&template.file_header_suffix);
+                    Self::append_transformed_text(
+                        path_str,
+                        content.as_ref(),
+                        &mut output,
+                        minify,
+                        normalize_lf,
+                    );
+                    output.push_str(&template.file_footer);
+                }
+            }
         }
-        for (path, content) in files {
-            let path_str = path.as_ref();
-            output.push_str(&template.file_header_prefix);
-            output.push_str(path_str);
-            output.push_str(&template.file_header_suffix);
-            Self::append_transformed_text(
-                path_str,
-                content.as_ref(),
-                &mut output,
-                minify,
-                normalize_lf,
-            );
-            output.push_str(&template.file_footer);
-        }
+
         if !template.postamble.is_empty() {
             output.push_str(&template.postamble);
         }
         output
+    }
+
+    #[inline]
+    pub fn calculate_mixed_capacity(
+        files: &[(&str, &str, bool)],
+        template: &OutputTemplate,
+        include_tree_in_this_chunk: bool,
+    ) -> usize {
+        match template.pack_content_mode {
+            PackContentMode::PromptsOnly => {
+                template.effective_preamble().len() + template.postamble.len()
+            }
+            PackContentMode::TreeOnly => {
+                let tree_len = if include_tree_in_this_chunk {
+                    Self::calculate_mixed_tree_header_len(files)
+                } else {
+                    0
+                };
+                template.effective_preamble().len() + tree_len + template.postamble.len()
+            }
+            PackContentMode::SignaturesOnly | PackContentMode::Full => {
+                let tree_len = if include_tree_in_this_chunk && template.include_file_tree {
+                    Self::calculate_mixed_tree_header_len(files)
+                } else {
+                    0
+                };
+                let fixed_marker_len = template.fixed_marker_bytes_per_file();
+                let files_len: usize = files
+                    .iter()
+                    .map(|(path, content, _)| path.len() + content.len() + fixed_marker_len)
+                    .sum();
+                template.effective_preamble().len()
+                    + tree_len
+                    + files_len
+                    + template.postamble.len()
+            }
+        }
+    }
+
+    #[inline]
+    pub fn calculate_mixed_tree_header_len(files: &[(&str, &str, bool)]) -> usize {
+        if files.is_empty() {
+            return 0;
+        }
+        let lines_bytes: usize =
+            files.iter().map(|(path, _, _)| TREE_LINE_PREFIX.len() + path.len() + 1).sum();
+        TREE_HEADER_OPEN.len() + lines_bytes + TREE_HEADER_CLOSE.len()
+    }
+
+    #[inline]
+    fn append_mixed_tree_header(files: &[(&str, &str, bool)], out: &mut String) {
+        if files.is_empty() {
+            return;
+        }
+        out.push_str(TREE_HEADER_OPEN);
+        for &(path, _, _) in files {
+            out.push_str(TREE_LINE_PREFIX);
+            out.push_str(path);
+            out.push('\n');
+        }
+        out.push_str(TREE_HEADER_CLOSE);
+    }
+
+    /// Потоковая упаковка файлов со смешанным стилем (например, основные файлы в `Full`,
+    /// а автоподтянутые зависимости — в `SignaturesOnly`) с 1 аллокацией кучи.
+    pub fn format_mixed_files_with_skeletonizer<K: CodeSkeletonPort>(
+        files: &[(&str, &str, bool)],
+        template: &OutputTemplate,
+        include_tree_in_this_chunk: bool,
+        minify: bool,
+        normalize_lf: bool,
+        skeletonizer: &K,
+    ) -> String {
+        let capacity = Self::calculate_mixed_capacity(files, template, include_tree_in_this_chunk);
+        let mut output = String::with_capacity(capacity);
+
+        let effective_preamble = template.effective_preamble();
+        if !effective_preamble.is_empty() {
+            output.push_str(effective_preamble);
+        }
+
+        match template.pack_content_mode {
+            PackContentMode::PromptsOnly => {}
+            PackContentMode::TreeOnly => {
+                if include_tree_in_this_chunk {
+                    Self::append_mixed_tree_header(files, &mut output);
+                }
+            }
+            PackContentMode::SignaturesOnly | PackContentMode::Full => {
+                if include_tree_in_this_chunk && template.include_file_tree {
+                    Self::append_mixed_tree_header(files, &mut output);
+                }
+                let force_skeleton = template.pack_content_mode == PackContentMode::SignaturesOnly;
+                for &(path, content, use_skeleton) in files {
+                    output.push_str(&template.file_header_prefix);
+                    output.push_str(path);
+                    output.push_str(&template.file_header_suffix);
+                    if force_skeleton || use_skeleton {
+                        Self::append_skeleton_text(
+                            path,
+                            content,
+                            &mut output,
+                            normalize_lf,
+                            skeletonizer,
+                        );
+                    } else {
+                        Self::append_transformed_text(
+                            path,
+                            content,
+                            &mut output,
+                            minify,
+                            normalize_lf,
+                        );
+                    }
+                    output.push_str(&template.file_footer);
+                }
+            }
+        }
+
+        if !template.postamble.is_empty() {
+            output.push_str(&template.postamble);
+        }
+        output
+    }
+
+    #[inline]
+    pub fn append_skeleton_text<K: CodeSkeletonPort>(
+        rel_path: &str,
+        raw: &str,
+        out: &mut String,
+        normalize_lf: bool,
+        skeletonizer: &K,
+    ) {
+        let mut base_sink = PlainTextSink::new(out);
+        if normalize_lf {
+            let mut lf_sink = LfNormalizingSink::new(&mut base_sink);
+            skeletonizer.write_skeleton(rel_path, raw, &mut lf_sink);
+        } else {
+            skeletonizer.write_skeleton(rel_path, raw, &mut base_sink);
+        }
     }
 
     #[inline]
@@ -241,12 +499,12 @@ impl TemplateEngine {
             if minify {
                 Self::append_minified_to_sink(rel_path, raw, &mut lf_sink);
             } else {
-                lf_sink.push_str(raw);
+                TextSink::push_str(&mut lf_sink, raw);
             }
         } else if minify {
             Self::append_minified_to_sink(rel_path, raw, &mut base_sink);
         } else {
-            base_sink.push_str(raw);
+            TextSink::push_str(&mut base_sink, raw);
         }
     }
 }
@@ -297,10 +555,14 @@ fn append_minified_indented<S: TextSink>(raw: &str, comment_style: CommentStyle,
             if !is_shebang && trimmed_both.starts_with(strat.prefix) {
                 continue;
             }
-            if is_shebang || !trimmed_end.contains(strat.prefix) {
+            if is_shebang {
                 trimmed_end
-            } else {
-                let comment_pos = if strat.is_double_byte {
+            } else if let Some(first_marker_pos) = trimmed_end.find(strat.prefix) {
+                let prefix_has_quotes =
+                    trimmed_end.get(..first_marker_pos).is_some_and(|p| p.contains(['"', '\'']));
+                let comment_pos = if !prefix_has_quotes {
+                    Some(first_marker_pos)
+                } else if strat.is_double_byte {
                     find_unquoted_double_char(trimmed_end, strat.marker_byte)
                 } else {
                     find_unquoted_char_comment(trimmed_end, strat.marker_byte)
@@ -310,6 +572,8 @@ fn append_minified_indented<S: TextSink>(raw: &str, comment_style: CommentStyle,
                 } else {
                     trimmed_end
                 }
+            } else {
+                trimmed_end
             }
         } else {
             trimmed_end
@@ -361,10 +625,15 @@ fn extract_clean_block_or_c_line<'a>(
         if line.starts_with("//") {
             return None;
         }
-        if line.contains("//")
-            && let Some(comment_pos) = find_unquoted_double_char(line, b'/')
-        {
-            line = line.get(..comment_pos).unwrap_or(line).trim_end();
+        if let Some(slash_pos) = line.find("//") {
+            let comment_pos = if line.get(..slash_pos).is_some_and(|p| p.contains('"')) {
+                find_unquoted_double_char(line, b'/')
+            } else {
+                Some(slash_pos)
+            };
+            if let Some(pos) = comment_pos {
+                line = line.get(..pos).unwrap_or(line).trim_end();
+            }
         }
     }
     (!line.is_empty()).then_some(line)
@@ -435,7 +704,7 @@ fn find_unquoted_char_comment(line: &str, marker_byte: u8) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::TemplateEngine;
-    use crate::preset::models::template::OutputTemplate;
+    use crate::preset::models::template::{OutputTemplate, PackContentMode, SystemPromptMode};
 
     #[test]
     fn exact_capacity_matches_actual_length_with_and_without_tree() {
@@ -521,5 +790,40 @@ mod tests {
         TemplateEngine::append_transformed_text("src/lib.rs", raw_crlf, &mut out, true, true);
         assert_eq!(out, "pub fn demo() { let x = 1; }");
         assert!(!out.contains('\r'));
+    }
+
+    #[test]
+    fn prompts_only_mode_formats_only_prompts_with_exact_single_capacity() {
+        let files = vec![("src/main.rs", "fn main() {}\n")];
+        let mut tpl = OutputTemplate::canonical()
+            .with_pack_content_mode(PackContentMode::PromptsOnly)
+            .with_file_tree(true);
+        tpl.system_prompt_preset = SystemPromptMode::SearchReplacePatch;
+
+        let expected_cap = TemplateEngine::calculate_exact_capacity(&files, &tpl, true);
+        let out = TemplateEngine::format_files_preallocated(&files, &tpl, true, false, false);
+
+        assert_eq!(out.len(), expected_cap);
+        assert_eq!(out.capacity(), expected_cap);
+        assert!(out.contains("CODECONTEXT"));
+        assert!(!out.contains("src/main.rs"));
+        assert!(!out.contains("fn main()"));
+    }
+
+    #[test]
+    fn tree_only_mode_formats_project_tree_without_file_bodies_even_when_tree_flag_is_false() {
+        let files = vec![("src/a.rs", "fn secret_body_a() {}\n"), ("src/b.rs", "fn body_b() {}\n")];
+        let tpl = OutputTemplate::canonical()
+            .with_pack_content_mode(PackContentMode::TreeOnly)
+            .with_file_tree(false);
+
+        let expected_cap = TemplateEngine::calculate_exact_capacity(&files, &tpl, true);
+        let out = TemplateEngine::format_files_preallocated(&files, &tpl, true, false, false);
+
+        assert_eq!(out.len(), expected_cap);
+        assert_eq!(out.capacity(), expected_cap);
+        assert!(out.starts_with(concat!("=== ", "PROJECT TREE ===\n- src/a.rs\n- src/b.rs\n")));
+        assert!(!out.contains(concat!("=== ", "FILE:")));
+        assert!(!out.contains("secret_body_a"));
     }
 }

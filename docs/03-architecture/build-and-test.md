@@ -31,9 +31,19 @@ cargo test --package app --test architecture -- --nocapture
 # 3. Проверка инварианта ровно 1 аллокации кучи при сборке 4 МБ (dhat)
 cargo test --package scanner --test heap_allocations -- --test-threads=1 --nocapture
 
-# 4. Property-based фаззинг песочницы и парсера на 1 000 входов (proptest)
+# 4. Проверка нулевых аллокаций горячих путей UI (dhat, отдельный тест-бинарь)
+cargo test --release --package ui --test ui_allocations -- --nocapture
+
+# 5. Property-based фаззинг песочницы и парсера на 1 000 входов (proptest)
 cargo nextest run --release --package apply --test proptest_invariants
 
-# 5. Замер пропускной способности в ГБ/с (divan)
+# 6. Замер пропускной способности в ГБ/с (divan)
 cargo bench --package scanner
+
+# 7. Бенчмарки домена и Composition Root (divan)
+cargo bench --package core
+cargo bench --package di
+
+# 8. Полный pre-flight прогон локально (Windows)
+check_quality.bat
 ```

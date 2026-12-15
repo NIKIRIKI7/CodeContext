@@ -3,10 +3,12 @@ use core::shared_kernel::fs::line_ending::LineEnding;
 const MAX_STACK_BIGRAMS: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
-struct TrimmedLine<'a> {
+struct TrimmedSpan<'a> {
     raw_idx: usize,
+    line_start: usize,
+    content_end: usize,
+    line_end: usize,
     trimmed: &'a str,
-    indent_cols: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -201,47 +203,59 @@ pub(crate) fn try_trimmed_subsequence_replace(
     replace: &str,
     target_ending: LineEnding,
 ) -> Option<String> {
-    let mut search_ne = Vec::new();
+    let mut search_ne: Vec<&str> = Vec::with_capacity(16);
+    let mut first_search_indent = 0_usize;
     let mut search_raw_count = 0_usize;
-    for (raw_idx, line) in search.lines().enumerate() {
+    for line in search.lines() {
         search_raw_count += 1;
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            search_ne.push(TrimmedLine {
-                raw_idx,
-                trimmed,
-                indent_cols: count_leading_indent_cols(line),
-            });
+            if search_ne.is_empty() {
+                first_search_indent = count_leading_indent_cols(line);
+            }
+            search_ne.push(trimmed);
         }
     }
     let s_len = search_ne.len();
     if s_len == 0 {
         return None;
     }
-    let raw_lines: Vec<&str> = working.lines().collect();
-    let mut work_ne = Vec::with_capacity(raw_lines.len());
-    for (raw_idx, &line) in raw_lines.iter().enumerate() {
-        let trimmed = line.trim();
+
+    let est_lines = (working.len() / 24).clamp(16, 65_536);
+    let mut work_ne: Vec<TrimmedSpan<'_>> = Vec::with_capacity(est_lines);
+    let mut offset = 0_usize;
+    for (raw_idx, raw_line) in working.split_inclusive('\n').enumerate() {
+        let line_end = offset + raw_line.len();
+        let content_slice = raw_line.trim_end_matches(['\r', '\n']);
+        let content_end = offset + content_slice.len();
+        let trimmed = content_slice.trim();
         if !trimmed.is_empty() {
-            work_ne.push(TrimmedLine {
+            work_ne.push(TrimmedSpan {
                 raw_idx,
+                line_start: offset,
+                content_end,
+                line_end,
                 trimmed,
-                indent_cols: count_leading_indent_cols(line),
             });
         }
+        offset = line_end;
     }
     if work_ne.len() < s_len {
         return None;
     }
-    let first_s = search_ne.first()?;
-    let last_s = search_ne.last()?;
+
+    let &first_s = search_ne.first()?;
+    let &last_s = search_ne.last()?;
     let max_raw_span = search_raw_count.saturating_add(12);
     let mut matched_span: Option<(usize, usize)> = None;
     for start_ne in 0..=(work_ne.len() - s_len) {
-        let end_ne = start_ne + s_len - 1;
         let w_first = work_ne.get(start_ne)?;
+        if w_first.trimmed != first_s {
+            continue;
+        }
+        let end_ne = start_ne + s_len - 1;
         let w_last = work_ne.get(end_ne)?;
-        if w_first.trimmed != first_s.trimmed || w_last.trimmed != last_s.trimmed {
+        if w_last.trimmed != last_s {
             continue;
         }
         let raw_span = w_last.raw_idx.saturating_sub(w_first.raw_idx).saturating_add(1);
@@ -249,26 +263,47 @@ pub(crate) fn try_trimmed_subsequence_replace(
             continue;
         }
         let window = work_ne.get(start_ne..=end_ne)?;
-        if window.iter().zip(search_ne.iter()).all(|(w, s)| w.trimmed == s.trimmed) {
+        if window.iter().zip(search_ne.iter()).all(|(w, &s)| w.trimmed == s) {
             if matched_span.is_some() {
                 return None;
             }
             matched_span = Some((start_ne, end_ne));
         }
     }
+
     let (first_ne, last_ne) = matched_span?;
     let first_work = work_ne.get(first_ne)?;
     let last_work = work_ne.get(last_ne)?;
-    let indent_delta =
-        compute_auto_indent_delta(first_work.indent_cols, first_s.indent_cols, replace);
-    let idx_view = IndexedText { raw_text: working, raw_lines, non_empty: Vec::new() };
-    Some(idx_view.replace_raw_line_range(
-        first_work.raw_idx,
-        last_work.raw_idx + 1,
-        replace,
-        indent_delta,
-        target_ending,
-    ))
+    let first_work_line = working.get(first_work.line_start..first_work.content_end).unwrap_or("");
+    let first_work_indent = count_leading_indent_cols(first_work_line);
+    let indent_delta = compute_auto_indent_delta(first_work_indent, first_search_indent, replace);
+
+    let eol = target_ending.as_str();
+    let mut out = String::with_capacity(working.len() + replace.len() + 32);
+    if replace.is_empty() {
+        if last_work.line_end > last_work.content_end {
+            out.push_str(working.get(..first_work.line_start).unwrap_or(""));
+            out.push_str(working.get(last_work.line_end..).unwrap_or(""));
+        } else {
+            let prefix = working.get(..first_work.line_start).unwrap_or("");
+            let clean_prefix =
+                prefix.strip_suffix("\r\n").or_else(|| prefix.strip_suffix('\n')).unwrap_or(prefix);
+            out.push_str(clean_prefix);
+        }
+        return Some(out);
+    }
+
+    out.push_str(working.get(..first_work.line_start).unwrap_or(""));
+    let mut first_rep = true;
+    for rep_line in replace.lines() {
+        if !first_rep {
+            out.push_str(eol);
+        }
+        append_reindented_line(&mut out, rep_line, indent_delta);
+        first_rep = false;
+    }
+    out.push_str(working.get(last_work.content_end..).unwrap_or(""));
+    Some(out)
 }
 
 /// Этап 4: Сопоставление по синтаксически нормализованным строкам.

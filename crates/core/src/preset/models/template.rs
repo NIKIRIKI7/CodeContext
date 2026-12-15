@@ -88,6 +88,51 @@ pub const PROMPT_BEHAVIOR_CONCISE: &str = concat!(
     "- Перед выдачей патча убедись, что все импорты, типы и вызовы функций согласованы и код компилируется без предупреждений.\n\n"
 );
 
+pub const PROMPT_CONTEXT_REQUEST: &str = concat!(
+    "ПРОТОКОЛ ЗАПРОСА ФАЙЛОВ КОНТЕКСТА (CODECONTEXT)\n",
+    "Если для точного ответа тебе не хватает исходного кода конкретных файлов (ты видишь только дерево проекта или сигнатуры), НЕ угадывай их содержимое. Запроси нужные файлы строго в следующем блоке:\n",
+    "=== REQUEST FILES ===\n",
+    "path/to/first_file.rs\n",
+    "path/to/second_file.rs\n",
+    "=== END REQUEST ===\n",
+    "- Указывай точные относительные пути от корня проекта через прямой слэш `/` (по одному пути на строку).\n",
+    "- Не запрашивай секреты (.env, ключи, сертификаты) и бинарные файлы.\n",
+    "- Запрашивай только минимально необходимый набор файлов для решения задачи.\n\n"
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackContentMode {
+    PromptsOnly,
+    TreeOnly,
+    SignaturesOnly,
+    #[default]
+    Full,
+}
+
+impl PackContentMode {
+    #[inline]
+    pub const fn needs_file_contents(self) -> bool {
+        matches!(self, Self::SignaturesOnly | Self::Full)
+    }
+
+    #[inline]
+    pub const fn includes_file_tree(self, include_file_tree_flag: bool) -> bool {
+        matches!(self, Self::TreeOnly) || (self.needs_file_contents() && include_file_tree_flag)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn next_in_cycle(self) -> Self {
+        match self {
+            Self::PromptsOnly => Self::TreeOnly,
+            Self::TreeOnly => Self::SignaturesOnly,
+            Self::SignaturesOnly => Self::Full,
+            Self::Full => Self::PromptsOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptCategory {
@@ -149,6 +194,14 @@ pub fn default_prompt_blocks() -> Vec<PromptBlockItem> {
             category: PromptCategory::Behavior,
             custom_category: None,
             content: PROMPT_BEHAVIOR_CONCISE.trim_end().to_owned(),
+            enabled: false,
+        },
+        PromptBlockItem {
+            id: "tech_context_request".to_owned(),
+            title: "Протокол запроса файлов контекста (REQUEST FILES)".to_owned(),
+            category: PromptCategory::Behavior,
+            custom_category: None,
+            content: PROMPT_CONTEXT_REQUEST.trim_end().to_owned(),
             enabled: false,
         },
     ]
@@ -250,6 +303,8 @@ impl ParserConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputTemplate {
+    #[serde(default)]
+    pub pack_content_mode: PackContentMode,
     pub include_file_tree: bool,
     #[serde(default)]
     pub system_prompt_preset: SystemPromptMode,
@@ -273,6 +328,7 @@ impl OutputTemplate {
     #[inline]
     pub fn canonical() -> Self {
         Self {
+            pack_content_mode: PackContentMode::Full,
             include_file_tree: false,
             system_prompt_preset: SystemPromptMode::None,
             prompt_blocks: default_prompt_blocks(),
@@ -338,6 +394,13 @@ impl OutputTemplate {
                 }
             }
         }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn with_pack_content_mode(mut self, pack_content_mode: PackContentMode) -> Self {
+        self.pack_content_mode = pack_content_mode;
+        self
     }
 
     #[must_use]

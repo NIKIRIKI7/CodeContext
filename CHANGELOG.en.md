@@ -13,6 +13,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- **Dependency Graph & Auto-Expansion (`crates/core`, `crates/scanner`, `crates/ui`)**: The import analyzer (`CodeDependencyAnalyzer`) builds an edge graph from `use`/`mod` (Rust), `import`/`require` plus `tsconfig` aliases (JS/TS), `using`/namespaces (C#), `import` (Python), and Go imports; a BFS closure (`DependencyResolver`) pulls direct and reverse dependencies of the selected files with bounded depth (1–8) and a capped number of added files (1–200). Every file tracks its selection origin (`SelectionOrigin`: `Manual` / `AutoDependency { min_depth }`), so unchecking a primary file removes only the auto-dependencies that no remaining source still needs.
+- **Signature Skeletonizer `SignaturesOnly` (`crates/scanner`, `crates/core`)**: A zero-allocation lexer (`lexer_fsm`) and brace/indent dialects collapse function and method bodies while keeping signatures, type/trait/interface declarations, and imports for Rust, C#, Java/Kotlin, JS/TS(X), Go, C++, and Python. Nested raw strings, template literals, verbatim strings, lifetimes, `'{'`/`'}'` char literals, and multi-line Python `def`s are handled correctly.
+- **AI File Request Protocol `REQUEST FILES` (`crates/core`, `crates/ui`)**: The `PROMPT_CONTEXT_REQUEST` system prompt instructs the model to request files in a `=== REQUEST FILES ===` block instead of guessing. `ContextRequestResolver` parses canonical blocks, Markdown lists, fenced blocks, and bare paths (including extension-less files such as `Justfile`, `Dockerfile`, `VERSION`) and resolves exact paths, case-insensitive matches, directory expansion, and unique suffixes; ambiguous, missing, and blocked paths land in dedicated modal sections instead of the selection.
+- **“AI Request” Modal (`crates/ui`)**: Paste a reply from the clipboard, pick a strategy (`Requested only` / `Add to current`), resolve ambiguous paths manually, and run `Select in tree` / `Select & Copy`. Escape, backdrop clicks, and text-input focus are isolated from the rest of the window.
+- **Packaging Modes `PackContentMode` (`crates/core`, `crates/ui`, `crates/config`)**: Four cyclically switchable modes — `PromptsOnly`, `TreeOnly`, `SignaturesOnly`, `Full`; `TreeOnly` packs just the project tree without reading contents, `SignaturesOnly` emits skeletons instead of full files. The mode is persisted in the preset and reachable from the preview pane.
+- **Configuration `Schema v3` (`crates/config`)**: New `dependencies` section (`enabled`, `max_depth`, `direction`, `max_added_files`, `render_mode`, `ui_behavior`), `template.pack_content_mode`, and a project overlay for dependencies with `v0 -> v1 -> v2 -> v3` migration. The `Defaults -> Global -> Project` cascade supports partial dependency overlays; default `prompt_blocks` are no longer serialized into config files.
+- **Analysis & Configuration in UI (`crates/ui`)**: A new “Auto Dependency Expansion” section in the rules editor (toggle, depth, `Out/In/Both` direction, render mode), a pack-mode switcher in the live preview, and a `DEP` badge in the file tree for auto-expanded nodes.
+- **Expanded Benchmarks & Tests (`crates/core`, `crates/scanner`, `crates/di`)**: Added `core_throughput` and `di_throughput` (divan) suites, benchmarks for pack modes, per-language skeletonizer throughput, graph construction, and 500-file BFS closure; integration suites `context_request_invariants`, `dependency_graph_invariants`, and `skeleton_invariants` cover cycles, self-loops, barrel-import explosions, imports inside comments, C# namespace pruning, and adversarial inputs, while the “skeleton never exceeds input length” property is checked with proptest.
+- **`check_quality.bat` Pre-Flight Script**: A local run of `VERSION`/`Cargo.toml` consistency, `cargo fmt --check`, Clippy (`-D warnings`), `cargo deny`, architecture tests, `nextest`/`cargo test`, the `dhat` zero-allocation invariants of `scanner` and `ui`, and proptest.
+
+### Performance
+- **Streaming File Reads (`crates/scanner`)**: Files under 8 KB no longer allocate the probe buffer twice — the probe is read straight into an exactly sized `Vec`; large files read the probe into a stack array without a redundant length check.
+- **Plan Operation Collector (`crates/apply`)**: Path deduplication in `PlanOperationsCollector` replaced linear scanning with an FNV-1a hash set plus collision verification.
+- **Fuzzy Matcher (`crates/apply`)**: The `try_trimmed_subsequence_replace` stage drops intermediate `Vec<&str>` buffers and repeated passes — lines are indexed by byte ranges directly into the source buffer, removing per-patch allocations.
+- **Response Parsers & Patcher (`crates/apply`)**: Single-file block merging (`search_replace`, `unified_diff`), glued code-fence handling without extra copies (`Cow`), `CRLF` normalization only when needed, and an inlined fallback matcher chain in `patcher`.
+- **File System Walk (`crates/scanner`)**: `.gitignore`/`.ignore` checks and metadata reads now happen before `into_path()`, and the final file vector is preallocated from the total collected entry count.
+- **Updater SHA-256 (`crates/platform`)**: Padding no longer copies the whole input — full 64-byte blocks are hashed in place and the tail is assembled in a 128-byte stack buffer.
+- **Updater Binary Validation (`crates/platform`)**: Metadata plus a 4-byte `MZ`/`ELF`/`Mach-O` magic read replace loading the entire file. `SystemUpdater::new_in_memory()` no longer touches real system paths during tests.
+
+### Fixed
+- **Unselection & Auto-Dependencies (`crates/core`)**: Unchecking a primary file removes only the auto-expanded nodes no remaining source still needs; `auto_dependency_count` and preview statistics are recomputed correctly.
+- **File Request Security (`crates/core`)**: AI requests pass through `SecretGuard` and the sandbox — `..` traversal, absolute and UNC paths, drive prefixes, NTFS ADS, and `NUL` are blocked, and secrets (`.env`, keys, certificates) never enter the selection even when requested explicitly or inside a requested directory.
+- **Empty and Hallucinated Request Blocks (`crates/core`)**: An empty `REQUEST FILES` block and paths missing from the project no longer wipe the current selection under the `ReplaceSelection` strategy.
+- **Recent Projects List (`crates/ui`)**: An empty in-session list falls back to the global config, and the active path is compared after `canonicalize`, so the current project highlight survives differently written paths.
+- **Request Modal & Hotkeys (`crates/ui`)**: While the request modal is open, global hotkeys are suppressed and Escape closes only the modal; tree search and other overlays are isolated the same way.
+
 ## [0.3.0] - 2026-11-07
 
 ### Added

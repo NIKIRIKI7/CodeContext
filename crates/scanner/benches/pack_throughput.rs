@@ -5,7 +5,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::assert_is_empty
 )]
 
 use std::fmt::Write as _;
@@ -14,17 +15,24 @@ use std::path::PathBuf;
 
 use core::packing::aggregates::file_entry::FileEntry;
 use core::packing::aggregates::project::Project;
+use core::packing::ports::analyzer::DependencyGraphPort as _;
+use core::packing::ports::clipboard::{ClipboardPort, ClipboardPortError};
 use core::packing::ports::scanner::FileScannerPort as _;
 use core::packing::services::chunker::Chunker;
+use core::packing::services::intelligence::dependency_resolver::DependencyResolver;
+use core::packing::services::pack_service::PackService;
 use core::packing::services::secret_guard::SecretGuard;
-use core::preset::models::preset::FolderOverrideMode;
-use core::preset::models::preset::Preset;
-use core::preset::models::template::OutputTemplate;
+use core::preset::models::preset::DependencyExpansionConfig;
+use core::preset::models::preset::{FolderOverrideMode, Preset};
+use core::preset::models::template::{OutputTemplate, PackContentMode, SystemPromptMode};
 use core::shared_kernel::execution::cancel_token::CancelToken;
 use core::shared_kernel::fs::file_kind::FileKind;
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{AllocProfiler, Bencher};
-use scanner::{CompiledFilterPlan, FolderWalkVerdict, IgnoreFileScanner, is_valid_regex_pattern};
+use scanner::{
+    CodeDependencyAnalyzer, CodeSkeletonizer, CompiledFilterPlan, FolderWalkVerdict,
+    IgnoreFileScanner, is_valid_regex_pattern,
+};
 use tempfile::TempDir;
 
 #[global_allocator]
@@ -126,7 +134,15 @@ fn generate_in_memory_files(
         .collect()
 }
 
-#[divan::bench(args = [true, false], sample_count = 40)]
+struct NoopClipboard;
+
+impl ClipboardPort for NoopClipboard {
+    fn copy_text(&self, _text: &str) -> Result<(), ClipboardPortError> {
+        Ok(())
+    }
+}
+
+#[divan::bench(args = [true, false], sample_count = 20)]
 fn bench_1a_walk_gitignore_vs_no_gitignore(bencher: Bencher, respect_gitignore: bool) {
     let repo = generate_fs_repo(1_000, 4_000, 3, 1024);
     let scanner = IgnoreFileScanner::new();
@@ -143,7 +159,7 @@ fn bench_1a_walk_gitignore_vs_no_gitignore(bencher: Bencher, respect_gitignore: 
     });
 }
 
-#[divan::bench(args = [2, 12], sample_count = 40)]
+#[divan::bench(args = [2, 12], sample_count = 20)]
 fn bench_1b_walk_shallow_vs_deep_tree(bencher: Bencher, tree_depth: usize) {
     let repo = generate_fs_repo(2_000, 500, tree_depth, 512);
     let scanner = IgnoreFileScanner::new();
@@ -156,7 +172,7 @@ fn bench_1b_walk_shallow_vs_deep_tree(bencher: Bencher, tree_depth: usize) {
     });
 }
 
-#[divan::bench(args = [false, true], sample_count = 30)]
+#[divan::bench(args = [false, true], sample_count = 15)]
 fn bench_1c_real_pipeline_end_to_end_4mb(bencher: Bencher, minify: bool) {
     let repo = generate_fs_repo(1_000, 2_000, 4, 4096);
     let scanner = IgnoreFileScanner::new();
@@ -193,7 +209,33 @@ fn bench_2b_simd_detector_binary_early_nul(bencher: Bencher, size: usize) {
     });
 }
 
-#[divan::bench(args = [1, 4, 16, 64], sample_count = 20)]
+#[divan::bench(args = ["prompts_only", "tree_only", "signatures_only", "full"], sample_count = 15)]
+fn bench_1e_pack_service_content_modes_4mb(bencher: Bencher, mode: &str) {
+    let repo = generate_fs_repo(1_000, 1_000, 3, 4096);
+    let service = PackService::with_skeletonizer(
+        IgnoreFileScanner::new(),
+        NoopClipboard,
+        CodeSkeletonizer::new(),
+    );
+    let cancel_token = CancelToken::new();
+    let mut preset = Preset::default_code_preset();
+    preset.template.system_prompt_preset = SystemPromptMode::SearchReplacePatch;
+    preset.template.pack_content_mode = match mode {
+        "prompts_only" => PackContentMode::PromptsOnly,
+        "tree_only" => PackContentMode::TreeOnly,
+        "signatures_only" => PackContentMode::SignaturesOnly,
+        _ => PackContentMode::Full,
+    };
+    let project = service.index_project(&repo.root, preset, false, &cancel_token).unwrap();
+
+    bencher.counter(ItemsCount::new(1_000_usize)).bench_local(|| {
+        let res = service.pack_project(divan::black_box(&project), &cancel_token).unwrap();
+        assert!(!res.primary_text().is_empty());
+        divan::black_box(res.total_bytes)
+    });
+}
+
+#[divan::bench(args = [1, 4, 16, 64], sample_count = 15)]
 fn bench_3a_pack_scaling_mb_preallocated(bencher: Bencher, size_mb: usize) {
     let target_bytes = size_mb * 1024 * 1024;
     let files = generate_in_memory_files(size_mb * 250, target_bytes, false);
@@ -205,7 +247,7 @@ fn bench_3a_pack_scaling_mb_preallocated(bencher: Bencher, size_mb: usize) {
     });
 }
 
-#[divan::bench(args = [1, 4, 16, 64], sample_count = 20)]
+#[divan::bench(args = [1, 4, 16, 64], sample_count = 15)]
 fn bench_3b_pack_scaling_mb_naive(bencher: Bencher, size_mb: usize) {
     let target_bytes = size_mb * 1024 * 1024;
     let files = generate_in_memory_files(size_mb * 250, target_bytes, false);
@@ -222,7 +264,7 @@ fn bench_3b_pack_scaling_mb_naive(bencher: Bencher, size_mb: usize) {
     });
 }
 
-#[divan::bench(args = ["1_scan_index_only", "2_full_scan_read_pack"], sample_count = 30)]
+#[divan::bench(args = ["1_scan_index_only", "2_full_scan_read_pack"], sample_count = 15)]
 fn bench_1d_stage_breakdown_4mb(bencher: Bencher, stage: &str) {
     let repo = generate_fs_repo(1_000, 2_000, 4, 4096);
     let scanner = IgnoreFileScanner::new();
@@ -385,7 +427,7 @@ fn bench_6a_compiled_filter_funnel_10k_paths_zero_alloc(bencher: Bencher) {
 }
 
 /// 6B. Top-Down Pruning и прозрачный транзит (`crates` исключена, `crates/core/src` включена).
-#[divan::bench(sample_count = 40)]
+#[divan::bench(sample_count = 20)]
 fn bench_6b_top_down_pruning_transparent_ancestor_transit(bencher: Bencher) {
     let repo = generate_fs_repo(500, 4_000, 3, 512);
     fs::create_dir_all(repo.root.join("crates/core/src")).unwrap();
@@ -529,5 +571,70 @@ fn bench_6e_extension_whitelist_vs_blacklist_10k(bencher: Bencher, mode: &str) {
         }
         assert!(allowed >= 6_000);
         divan::black_box(allowed)
+    });
+}
+
+#[divan::bench(args = ["rust", "csharp", "tsx", "python"], sample_count = 40)]
+fn bench_7_skeletonizer_multi_language_throughput(bencher: Bencher, lang: &str) {
+    let (path, unit) = match lang {
+        "csharp" => (
+            "src/Service.cs",
+            "public class Svc { public int Run(int x) { var s = \"{}\"; return x * 2; } }\n",
+        ),
+        "tsx" => (
+            "web/App.tsx",
+            "export const Card = (p: Props): JSX.Element => { return <div>{p.id}</div>; };\n",
+        ),
+        "python" => (
+            "app/worker.py",
+            "def run(items: list[int]) -> int:\n    total = 0\n    for x in items:\n        total += x\n    return total\n",
+        ),
+        _ => (
+            "src/lib.rs",
+            "pub fn compute<'a>(v: &'a str) -> usize { let c = '{'; v.len() + usize::from(c == '{') }\n",
+        ),
+    };
+    let payload = unit.repeat(2_000);
+    let skeletonizer = CodeSkeletonizer::new();
+
+    bencher.counter(BytesCount::new(payload.len())).bench_local(|| {
+        let out = skeletonizer.extract_to_string(path, divan::black_box(&payload));
+        assert!(out.len() < payload.len());
+        divan::black_box(out)
+    });
+}
+
+#[divan::bench(sample_count = 30)]
+fn bench_8_dependency_graph_build_and_bfs_closure_500_files(bencher: Bencher) {
+    let mut hydrated: Vec<(String, String)> = Vec::with_capacity(500);
+    let mut entries: Vec<FileEntry> = Vec::with_capacity(500);
+    for i in 0..500 {
+        let rel = format!("src/mod_{i:03}.ts");
+        let next = (i * 2 + 1) % 500;
+        let next2 = (i * 2 + 2) % 500;
+        let body = format!(
+            "import {{ a }} from './mod_{next:03}';\nimport {{ b }} from './mod_{next2:03}';\nexport const x = {i};\n"
+        );
+        entries.push(FileEntry::new(rel.clone(), body.len() as u64, FileKind::SourceCode));
+        hydrated.push((rel, body));
+    }
+    let mut project =
+        Project::new(PathBuf::from("/workspace"), entries, Preset::default(), Vec::new());
+    project.set_directory_selected("", false);
+    project.set_file_selected("src/mod_000.ts", true);
+    let indexed: Vec<&str> = project.entries().iter().map(|e| e.rel_path.as_str()).collect();
+    let analyzer = CodeDependencyAnalyzer::new();
+    let cfg = DependencyExpansionConfig {
+        enabled: true,
+        max_depth: 5,
+        max_added_files: 30,
+        ..DependencyExpansionConfig::default()
+    };
+
+    bencher.counter(ItemsCount::new(500_usize)).bench_local(|| {
+        let graph = analyzer.build_dependency_graph(&indexed, divan::black_box(&hydrated));
+        let closure = DependencyResolver::compute_closure(&graph, &project, &cfg);
+        assert_eq!(closure.added_count(), 30);
+        divan::black_box(closure)
     });
 }

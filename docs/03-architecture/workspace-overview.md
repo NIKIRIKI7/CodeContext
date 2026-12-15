@@ -8,8 +8,8 @@
 
 | Крейт | Слой архитектуры | Разрешённые локальные зависимости | Назначение |
 | :--- | :--- | :--- | :--- |
-| **`core`** | Domain + Application Core | *Нет (`[]`)* | Чистая доменная логика, разделённая на поддомены (`shared_kernel`, `packing`, `applying`, `preset`, `system`). |
-| **`scanner`** | Infrastructure Adapter (ACL) | `core` | Параллельный обход ФС (`ignore`, `rayon`), детекция бинарников (`memchr`), потоковое чтение и минификация. |
+| **`core`** | Domain + Application Core | *Нет (`[]`)* | Чистая доменная логика, разделённая на поддомены (`shared_kernel`, `packing`, `applying`, `preset`, `system`). Владеет графом зависимостей (`DependencyGraph`, `DependencyResolver`), протоколом запроса файлов (`ContextRequestResolver`) и режимами упаковки (`PackContentMode`). |
+| **`scanner`** | Infrastructure Adapter (ACL) | `core` | Параллельный обход ФС (`ignore`, `rayon`), детекция бинарников (`memchr`), потоковое чтение и минификация. Реализует `CodeSkeletonPort` (скелетонайзер сигнатур) и `DependencyGraphPort` (анализатор импортов). |
 | **`apply`** | Infrastructure Adapter (ACL) | `core` | Парсинг ответов ИИ, автофикс, генерация diff (`similar`), песочница, атомарная запись и бэкапы. |
 | **`config`** | Infrastructure Adapter (ACL) | `core` | Сериализация JSON (`serde`), каскадное чтение настроек и миграции версий схемы. |
 | **`platform`** | Infrastructure Adapter (ACL) | `core` | Адаптеры ОС: буфер обмена (`arboard`), глобальные хоткеи, Single-Instance IPC и меню Проводника/Finder. |
@@ -29,3 +29,24 @@
 6. **`test_6_gpui_state_entity_view_conventions`** — защищает паттерн `State-Entity-View` в `crates/ui`.
 7. **`test_7_deep_modules_encapsulation_and_acyclic_graph`** — запускает `cargo-machete`, `cargo-modules` и `cargo-public-api`.
 8. **`test_8_max_files_per_directory_cohesion`** — запрещает накапливать более **4 файлов реализации** в любой папке `src/`.
+
+---
+
+## 3. Порты Intelligence: скелетоны и граф зависимостей
+
+Два расширения `packing` сохраняют `core` свободным от парсеров конкретных языков — домен объявляет только порты, а адаптеры реализуют их в `scanner`:
+
+| Порт (`crates/core/src/packing/ports/analyzer.rs`) | Адаптер | Назначение |
+| :--- | :--- | :--- |
+| `CodeSkeletonPort` | `scanner::CodeSkeletonizer` | Сворачивает тела функций в сигнатуры для режима `PackContentMode::SignaturesOnly`. Пишет через `SkeletonSink`, поэтому строка результата преаллоцируется по длине входа и лексер не делает ни одной аллокации кучи. |
+| `DependencyGraphPort` | `scanner::CodeDependencyAnalyzer` | Строит `DependencyGraph` (`Import`, `ModuleDecl`, `SymbolReference`) по `use`/`mod` (Rust), `import`/`require` и алиасам `tsconfig` (JS/TS), `using`/namespace (C#), `import` (Python) и Go. |
+
+`PackService` параметризован обоими портами (`PackService<S, C, K = PassthroughSkeletonizer, D = EmptyDependencyGraphBuilder>`), поэтому тесты и headless-режим по умолчанию работают без парсеров, а `di::AppContainer` подключает реальные адаптеры одной строкой.
+
+### 3.1. Поток автоподтягивания зависимостей
+1. `Project` хранит `selection_origins: Vec<SelectionOrigin>`, где ручной выбор — `Manual`, а подтянутый узел — `AutoDependency { min_depth }`.
+2. `DependencyResolver::compute_closure` берёт `manual_selected_indices()` как источники BFS и обходит граф в направлении `DependencyDirection` (`Outgoing` / `Incoming` / `Both`).
+3. Глубина ограничена `max_depth` (1–8), объём — `max_added_files` (1–200); циклы и self-loops завершаются детерминированно, так как узлы помечаются посещёнными по минимальной дистанции.
+4. Повторное снятие галочки с основного файла пересчитывает замыкание и убирает только осиротевшие автозависимости.
+
+Протокол `REQUEST FILES` решается в домене (`ContextRequestResolver`) по цепочке экстракторов (`DEFAULT_REQUEST_EXTRACTOR_CHAIN`) и всегда проходит через `SecretGuard` и песочницу путей: неоднозначные и заблокированные пути не попадают в выборку, а отдаются UI отдельными секциями.

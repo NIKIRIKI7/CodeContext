@@ -5,8 +5,12 @@ use std::path::{Path, PathBuf};
 use core::packing::aggregates::pack_result::PackResult;
 use core::packing::aggregates::project::{Project, compare_paths_folders_first};
 use core::packing::ports::clipboard::{ClipboardPort, ClipboardPortError};
+use core::packing::services::intelligence::dependency_resolver::DependencyResolver;
+use core::packing::services::intelligence::request_resolver::ContextRequestResolver;
 use core::packing::services::pack_service::PackServiceError;
-use core::preset::models::preset::Preset;
+use core::packing::values::context_request::{ContextRequestResolution, RequestSelectionStrategy};
+use core::packing::values::dependency_graph::{DependencyClosureReport, DependencyGraph};
+use core::preset::models::preset::{DependencyExpansionConfig, Preset};
 use core::preset::models::resolution::ResolvedConfig;
 use core::preset::ports::config_repo::ConfigPortError;
 use core::shared_kernel::execution::cancel_token::CancelToken;
@@ -18,14 +22,17 @@ use crate::features::context_packer::components::file_tree::{
     TreeContextMenuState, TreeSortMode, TriState,
 };
 use core::preset::models::template::{
-    PromptBlockItem, PromptCategory, SystemPromptMode, default_prompt_blocks,
+    PackContentMode, PromptBlockItem, PromptCategory, SystemPromptMode, default_prompt_blocks,
 };
 
 use crate::features::context_packer::components::filter_modal::{
     ExtensionFilterMode, ExtensionStatItem, FilterModalProps, FolderRuleItem, RegexTargetScope,
     RegexTemplateItem, SystemPromptModalProps,
 };
-use crate::features::context_packer::components::rules_editor::RuleToggleKind;
+use crate::features::context_packer::components::modals::request_modal::ContextRequestModalProps;
+use crate::features::context_packer::components::rules_editor::{
+    DependencyConfigAction, RuleToggleKind,
+};
 use crate::locale::{AppLocale, UiLabels};
 use crate::shared::containers::virtual_text::VirtualTextBuffer;
 use crate::shared::primitives::warning_banner::WarningBannerItem;
@@ -63,6 +70,8 @@ pub struct ContextPackerState {
     discovered_ext_counts: BTreeMap<String, usize>,
     discovered_top_folders: Vec<String>,
     hydrated_cache: Vec<(String, String)>,
+    dependency_graph: DependencyGraph,
+    last_dep_closure: DependencyClosureReport,
     pack_result: Option<PackResult>,
     tree_projection: FlatTreeProjection,
     focused_tree_index: Option<usize>,
@@ -89,6 +98,11 @@ pub struct ContextPackerState {
     editing_preview_line: Option<(usize, String)>,
     split_ratio: f32,
     resizing_split: bool,
+    request_modal_open: bool,
+    request_raw_input: String,
+    request_resolution: ContextRequestResolution,
+    request_strategy: RequestSelectionStrategy,
+    request_ambiguous_choices: BTreeMap<String, String>,
     pending_tree_scroll: Cell<Option<usize>>,
     pending_preview_scroll: Cell<Option<usize>>,
     collapsed_dirs: HashSet<String>,
@@ -112,6 +126,8 @@ impl ContextPackerState {
             discovered_ext_counts: BTreeMap::new(),
             discovered_top_folders: Vec::new(),
             hydrated_cache: Vec::new(),
+            dependency_graph: DependencyGraph::default(),
+            last_dep_closure: DependencyClosureReport::default(),
             pack_result: None,
             tree_projection: FlatTreeProjection::default(),
             focused_tree_index: None,
@@ -138,6 +154,11 @@ impl ContextPackerState {
             editing_preview_line: None,
             split_ratio: crate::theme::DEFAULT_LAYOUT.packer_split_ratio,
             resizing_split: false,
+            request_modal_open: false,
+            request_raw_input: String::new(),
+            request_resolution: ContextRequestResolution::default(),
+            request_strategy: RequestSelectionStrategy::ReplaceSelection,
+            request_ambiguous_choices: BTreeMap::new(),
             pending_tree_scroll: Cell::new(None),
             pending_preview_scroll: Cell::new(None),
             collapsed_dirs: HashSet::new(),
@@ -177,12 +198,22 @@ impl ContextPackerState {
         self.user_created_dirs.clear();
         self.renaming_path = None;
         self.editing_preview_line = None;
+        self.request_modal_open = false;
+        self.request_raw_input.clear();
+        self.request_resolution = ContextRequestResolution::default();
+        self.request_ambiguous_choices.clear();
         self.pending_tree_scroll.set(Some(0));
         self.pending_preview_scroll.set(Some(0));
         self.search_query.clear();
         self.collapsed_dirs.clear();
         self.resolved_config =
             self.container.preset_service().resolve_project_config(Some(&project_root));
+        if project_root.is_dir()
+            && let Ok(updated_global) =
+                self.container.preset_service().record_recent_project(&project_root)
+        {
+            self.resolved_config.global_config = updated_global;
+        }
         self.container.telemetry().record_timed(
             "config",
             "resolve_cascade",
@@ -272,11 +303,22 @@ impl ContextPackerState {
             ),
         );
 
+        self.dependency_graph = self
+            .container
+            .pack_service()
+            .build_dependency_graph(&indexed_project, &self.hydrated_cache);
+        let dep_cfg = self.resolved_config.effective_preset.dependencies.clone();
+        self.last_dep_closure = DependencyResolver::sync_project_auto_dependencies(
+            &mut indexed_project,
+            &self.dependency_graph,
+            &dep_cfg,
+        );
         let t_pack = std::time::Instant::now();
-        let packed = self.container.pack_service().pack_from_hydrated_cache(
+        let packed = self.container.pack_service().pack_from_hydrated_cache_with_graph(
             &indexed_project,
-            &indexed_project.preset().clone(),
+            &self.resolved_config.effective_preset,
             &self.hydrated_cache,
+            Some(&self.dependency_graph),
             0,
             &[],
         );
@@ -333,6 +375,8 @@ impl ContextPackerState {
     ) {
         self.hydrated_cache = hydrated_files;
         self.hydrated_cache.sort_unstable_by(|a, b| compare_paths_folders_first(&a.0, &b.0));
+        self.dependency_graph =
+            self.container.pack_service().build_dependency_graph(&project, &self.hydrated_cache);
         self.project = Some(project);
         self.apply_pack_result(pack_result);
         self.rebuild_tree_projection();
@@ -360,12 +404,15 @@ impl ContextPackerState {
     }
 
     pub fn set_directory_selected(&mut self, dir_prefix: &str, selected: bool) -> usize {
-        let Some(ref mut project) = self.project else {
-            return 0;
+        let changed = {
+            let Some(ref mut project) = self.project else {
+                return 0;
+            };
+            project.set_directory_selected(dir_prefix, selected)
         };
-        let changed = project.set_directory_selected(dir_prefix, selected);
         if changed > 0 {
             self.ui_status.copied_recently = false;
+            self.sync_dependency_expansion();
             self.rebuild_tree_projection();
             self.repack_from_memory_cache();
         }
@@ -373,12 +420,15 @@ impl ContextPackerState {
     }
 
     pub fn set_file_selected(&mut self, rel_path: &str, selected: bool) -> bool {
-        let Some(ref mut project) = self.project else {
-            return false;
+        let changed = {
+            let Some(ref mut project) = self.project else {
+                return false;
+            };
+            project.set_file_selected(rel_path, selected)
         };
-        let changed = project.set_file_selected(rel_path, selected);
         if changed {
             self.ui_status.copied_recently = false;
+            self.sync_dependency_expansion();
             self.rebuild_tree_projection();
             self.repack_from_memory_cache();
         }
@@ -496,7 +546,131 @@ impl ContextPackerState {
         self.prompt_modal_open = open;
         if open {
             self.ui_status.regex_filter_open = false;
+            self.request_modal_open = false;
             self.modal_input_focus = ModalInputFocus::None;
+        }
+    }
+
+    #[inline]
+    pub const fn is_request_modal_open(&self) -> bool {
+        self.request_modal_open
+    }
+
+    #[inline]
+    pub const fn set_request_modal_open(&mut self, open: bool) {
+        self.request_modal_open = open;
+        if open {
+            self.ui_status.regex_filter_open = false;
+            self.prompt_modal_open = false;
+            self.modal_input_focus = ModalInputFocus::None;
+        }
+    }
+
+    #[inline]
+    pub const fn request_resolution(&self) -> &ContextRequestResolution {
+        &self.request_resolution
+    }
+
+    #[inline]
+    pub const fn set_request_strategy(&mut self, strategy: RequestSelectionStrategy) {
+        self.request_strategy = strategy;
+    }
+
+    pub fn set_request_raw_input(&mut self, raw: String) {
+        self.request_raw_input = raw;
+        self.request_ambiguous_choices.clear();
+        self.request_resolution =
+            self.project.as_ref().map_or_else(ContextRequestResolution::default, |proj| {
+                ContextRequestResolver::resolve_for_project(proj, &self.request_raw_input)
+            });
+    }
+
+    pub fn load_request_from_clipboard(&mut self) {
+        if let Ok(clip_text) = self.container.clipboard().read_text()
+            && !clip_text.trim().is_empty()
+        {
+            self.set_request_raw_input(clip_text);
+        }
+    }
+
+    pub fn clear_request_input(&mut self) {
+        self.request_raw_input.clear();
+        self.request_resolution = ContextRequestResolution::default();
+        self.request_ambiguous_choices.clear();
+    }
+
+    pub fn toggle_request_ambiguous_choice(&mut self, raw_query: &str, candidate_path: &str) {
+        if self.request_ambiguous_choices.get(raw_query).is_some_and(|c| c == candidate_path) {
+            self.request_ambiguous_choices.remove(raw_query);
+        } else {
+            self.request_ambiguous_choices.insert(raw_query.to_owned(), candidate_path.to_owned());
+        }
+    }
+
+    #[inline]
+    pub fn request_effective_target_count(&self) -> usize {
+        let mut unique_extra = 0_usize;
+        for chosen in self.request_ambiguous_choices.values() {
+            if !self.request_resolution.matched.iter().any(|m| &m.rel_path == chosen) {
+                unique_extra += 1;
+            }
+        }
+        self.request_resolution.matched.len() + unique_extra
+    }
+
+    pub fn apply_context_request(&mut self, copy_immediately: bool) -> usize {
+        let chosen_ambiguous: Vec<String> =
+            self.request_ambiguous_choices.values().cloned().collect();
+        let selected_count = {
+            let Some(ref mut project) = self.project else {
+                return 0;
+            };
+            ContextRequestResolver::apply_resolution_to_project(
+                project,
+                &self.request_resolution,
+                self.request_strategy,
+                &chosen_ambiguous,
+            )
+        };
+
+        if selected_count > 0 {
+            if !self
+                .resolved_config
+                .effective_preset
+                .template
+                .pack_content_mode
+                .needs_file_contents()
+            {
+                self.resolved_config.effective_preset.template.pack_content_mode =
+                    PackContentMode::Full;
+            }
+            self.ui_status.copied_recently = false;
+            self.active_chunk_index = 0;
+            self.sync_dependency_expansion();
+            self.rebuild_tree_projection();
+            self.repack_from_memory_cache();
+            if copy_immediately {
+                let _ = self.copy_active_chunk_to_clipboard();
+            }
+            self.request_modal_open = false;
+        }
+
+        selected_count
+    }
+
+    pub fn build_request_modal_props(
+        &self,
+        labels: &'static UiLabels,
+        theme: &'static ThemeTokens,
+    ) -> ContextRequestModalProps {
+        ContextRequestModalProps {
+            raw_input: self.request_raw_input.clone(),
+            resolution: self.request_resolution.clone(),
+            strategy: self.request_strategy,
+            ambiguous_choices: self.request_ambiguous_choices.clone(),
+            effective_target_count: self.request_effective_target_count(),
+            labels,
+            theme,
         }
     }
 
@@ -1114,6 +1288,7 @@ impl ContextPackerState {
         self.ui_status.regex_filter_open = !self.ui_status.regex_filter_open;
         if self.ui_status.regex_filter_open {
             self.prompt_modal_open = false;
+            self.request_modal_open = false;
         } else {
             self.modal_input_focus = ModalInputFocus::None;
         }
@@ -1124,6 +1299,7 @@ impl ContextPackerState {
         self.ui_status.regex_filter_open = open;
         if open {
             self.prompt_modal_open = false;
+            self.request_modal_open = false;
         } else {
             self.modal_input_focus = ModalInputFocus::None;
         }
@@ -1917,7 +2093,12 @@ impl ContextPackerState {
                     let _ = indexed.set_file_selected(rel_path, true);
                 }
                 self.populate_hydrated_cache_from_project(&indexed, &token);
+                self.dependency_graph = self
+                    .container
+                    .pack_service()
+                    .build_dependency_graph(&indexed, &self.hydrated_cache);
                 self.project = Some(indexed);
+                self.sync_dependency_expansion();
                 self.rebuild_tree_projection();
                 self.repack_from_memory_cache();
             }
@@ -1955,6 +2136,75 @@ impl ContextPackerState {
         } else {
             self.repack_from_memory_cache();
         }
+    }
+
+    #[inline]
+    pub const fn pack_content_mode(&self) -> PackContentMode {
+        self.resolved_config.effective_preset.template.pack_content_mode
+    }
+
+    pub fn set_pack_content_mode(&mut self, mode: PackContentMode) {
+        if self.resolved_config.effective_preset.template.pack_content_mode == mode {
+            return;
+        }
+        self.ui_status.copied_recently = false;
+        self.resolved_config.effective_preset.template.pack_content_mode = mode;
+        self.active_chunk_index = 0;
+        self.repack_from_memory_cache();
+    }
+
+    #[inline]
+    pub const fn dependency_config(&self) -> &DependencyExpansionConfig {
+        &self.resolved_config.effective_preset.dependencies
+    }
+
+    pub fn set_dependency_expansion_config(&mut self, config: DependencyExpansionConfig) {
+        self.ui_status.copied_recently = false;
+        self.resolved_config.effective_preset.dependencies = config;
+        self.sync_dependency_expansion();
+        self.rebuild_tree_projection();
+        self.repack_from_memory_cache();
+    }
+
+    pub fn toggle_dependency_expansion(&mut self) {
+        self.apply_dependency_config_action(DependencyConfigAction::ToggleEnabled);
+    }
+
+    pub fn apply_dependency_config_action(&mut self, action: DependencyConfigAction) {
+        self.ui_status.copied_recently = false;
+        let deps = &mut self.resolved_config.effective_preset.dependencies;
+        match action {
+            DependencyConfigAction::ToggleEnabled => deps.enabled = !deps.enabled,
+            DependencyConfigAction::SetMaxDepth(d) => deps.max_depth = d,
+            DependencyConfigAction::SetDirection(dir) => deps.direction = dir,
+            DependencyConfigAction::SetRenderMode(mode) => deps.render_mode = mode,
+        }
+        self.sync_dependency_expansion();
+        self.rebuild_tree_projection();
+        self.repack_from_memory_cache();
+    }
+
+    #[inline]
+    pub const fn last_dependency_closure(&self) -> &DependencyClosureReport {
+        &self.last_dep_closure
+    }
+
+    #[inline]
+    pub fn auto_dependency_count(&self) -> usize {
+        self.project.as_ref().map_or(0, Project::auto_dependency_count)
+    }
+
+    fn sync_dependency_expansion(&mut self) {
+        let Some(ref mut project) = self.project else {
+            self.last_dep_closure = DependencyClosureReport::default();
+            return;
+        };
+        let dep_cfg = &self.resolved_config.effective_preset.dependencies;
+        self.last_dep_closure = DependencyResolver::sync_project_auto_dependencies(
+            project,
+            &self.dependency_graph,
+            dep_cfg,
+        );
     }
 
     pub fn set_max_chunk_bytes(&mut self, max_chunk_bytes: Option<usize>) {
@@ -2082,29 +2332,32 @@ impl ContextPackerState {
     }
 
     pub fn repack_from_memory_cache(&mut self) {
-        let Some(ref project) = self.project else {
-            return;
-        };
         let t_repack = std::time::Instant::now();
         let preset = &self.resolved_config.effective_preset;
-        let result = self.container.pack_service().pack_from_hydrated_cache(
-            project,
-            preset,
-            &self.hydrated_cache,
-            0,
-            &[],
-        );
-        self.container.telemetry().record_timed(
-            "pack",
-            "repack_memory",
-            t_repack.elapsed(),
-            format!(
-                "{} selected · {}",
-                result.packed_files_count,
-                crate::theme::format_bytes_human(result.total_bytes as u64)
-            ),
-        );
-        self.apply_pack_result(result);
+        if let Some(ref project) = self.project {
+            let result = self.container.pack_service().pack_from_hydrated_cache_with_graph(
+                project,
+                preset,
+                &self.hydrated_cache,
+                Some(&self.dependency_graph),
+                0,
+                &[],
+            );
+            self.container.telemetry().record_timed(
+                "pack",
+                "repack_memory",
+                t_repack.elapsed(),
+                format!(
+                    "{} selected · {}",
+                    result.packed_files_count,
+                    crate::theme::format_bytes_human(result.total_bytes as u64)
+                ),
+            );
+            self.apply_pack_result(result);
+        } else if preset.template.pack_content_mode == PackContentMode::PromptsOnly {
+            let result = self.container.pack_service().pack_prompts_only(preset);
+            self.apply_pack_result(result);
+        }
     }
 
     fn populate_hydrated_cache_from_project(&mut self, project: &Project, token: &CancelToken) {
@@ -2223,5 +2476,134 @@ fn resolve_category_from_text(
         }
         "свои" | "custom" => (PromptCategory::Custom, None),
         _ => (PromptCategory::Custom, Some(trimmed.to_owned())),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::fs;
+
+    use core::packing::ports::clipboard::ClipboardPort as _;
+    use core::packing::values::context_request::RequestSelectionStrategy;
+    use core::preset::models::template::PackContentMode;
+    use di::AppContainer;
+    use tempfile::TempDir;
+
+    use super::ContextPackerState;
+
+    #[test]
+    fn ai_file_request_flow_disambiguates_switches_from_tree_only_and_copies_to_clipboard() {
+        let temp = TempDir::new().unwrap();
+        let cfg_path = temp.path().join("global/config.json");
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src/a")).unwrap();
+        fs::create_dir_all(root.join("src/b")).unwrap();
+        fs::write(root.join("src/a/mod.rs"), "pub fn alpha() {}\n").unwrap();
+        fs::write(root.join("src/b/mod.rs"), "pub fn beta() {}\n").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join(".env"), "API_KEY=secret\n").unwrap();
+
+        let container = AppContainer::for_testing(cfg_path);
+        let mut state = ContextPackerState::new(container.clone(), Some(root));
+        state.set_pack_content_mode(PackContentMode::TreeOnly);
+        state.set_request_modal_open(true);
+
+        let ai_msg = concat!(
+            "=== REQUEST FILES ===\n",
+            "src/main.rs:1-5\n",
+            "mod.rs\n",
+            ".env\n",
+            "../../etc/passwd\n",
+            "=== END REQUEST ===\n"
+        );
+        container.clipboard().copy_text(ai_msg).unwrap();
+        state.load_request_from_clipboard();
+
+        assert_eq!(state.request_resolution().matched.len(), 1);
+        assert_eq!(state.request_resolution().ambiguous.len(), 1);
+        assert_eq!(state.request_resolution().blocked_secrets.len(), 1);
+        assert_eq!(state.request_resolution().blocked_sandbox.len(), 1);
+
+        state.toggle_request_ambiguous_choice("mod.rs", "src/a/mod.rs");
+        assert_eq!(state.request_effective_target_count(), 2);
+
+        state.set_request_strategy(RequestSelectionStrategy::ReplaceSelection);
+        let applied = state.apply_context_request(true);
+        assert_eq!(applied, 2);
+        assert!(!state.is_request_modal_open());
+        assert_eq!(state.pack_content_mode(), PackContentMode::Full);
+
+        let copied = container.clipboard().read_text().unwrap();
+        assert!(copied.contains("fn main() {}"));
+        assert!(copied.contains("pub fn alpha() {}"));
+        assert!(!copied.contains("pub fn beta() {}"));
+        assert!(!copied.contains("API_KEY=secret"));
+    }
+
+    #[test]
+    fn opening_projects_records_and_persists_recent_projects_history() {
+        let temp = TempDir::new().unwrap();
+        let cfg_path = temp.path().join("global/config.json");
+        let repo_a = temp.path().join("repo_a");
+        let repo_b = temp.path().join("repo_b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::write(repo_a.join("a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo_b.join("b.rs"), "pub fn b() {}\n").unwrap();
+
+        let container = AppContainer::for_testing(cfg_path);
+        let mut state = ContextPackerState::new(container.clone(), Some(repo_a));
+        state.open_project(repo_b).unwrap();
+
+        let persisted = container.preset_service().load_global_config();
+        assert_eq!(persisted.recent_projects.len(), 2);
+        assert!(persisted.recent_projects[0].ends_with("repo_b"));
+        assert!(persisted.recent_projects[1].ends_with("repo_a"));
+    }
+
+    #[test]
+    fn auto_dependency_expansion_pulls_dependencies_and_supports_signatures_only_mode() {
+        let temp = TempDir::new().unwrap();
+        let cfg_path = temp.path().join("global/config.json");
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/a.ts"),
+            "import { helper } from './d';\nexport function runA() { return helper() + 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/d.ts"),
+            "export function helper() {\n    const secretStep = 999;\n    return secretStep;\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/unrelated.ts"), "export const other = 0;\n").unwrap();
+
+        let container = AppContainer::for_testing(cfg_path);
+        let mut state = ContextPackerState::new(container, Some(root));
+        state.set_directory_selected("", false);
+        state.set_file_selected("src/a.ts", true);
+        assert_eq!(state.tree_projection().selected_files(), 1);
+
+        state.toggle_dependency_expansion();
+        assert_eq!(state.auto_dependency_count(), 1);
+        assert_eq!(state.tree_projection().selected_files(), 2);
+        assert!(state.preview_buffer().as_str().contains("secretStep = 999"));
+        assert!(!state.preview_buffer().as_str().contains("unrelated.ts"));
+
+        state.apply_dependency_config_action(
+            crate::features::context_packer::components::rules_editor::DependencyConfigAction::SetRenderMode(
+                core::preset::models::preset::DependencyRenderMode::SignaturesOnly,
+            ),
+        );
+        let mixed_preview = state.preview_buffer().as_str();
+        assert!(mixed_preview.contains("return helper() + 1;"));
+        assert!(mixed_preview.contains("export function helper() { /* ... */ }"));
+        assert!(!mixed_preview.contains("secretStep = 999"));
+
+        state.set_file_selected("src/a.ts", false);
+        assert_eq!(state.auto_dependency_count(), 0);
+        assert_eq!(state.tree_projection().selected_files(), 0);
     }
 }

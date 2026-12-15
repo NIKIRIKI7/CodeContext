@@ -165,6 +165,10 @@ jobs:
         if: matrix.run_tests
         run: cargo test --release --target ${{ matrix.target }} --package scanner --test heap_allocations -- --test-threads=1 --nocapture
 
+      - name: Verify zero-allocation UI hot paths (dhat)
+        if: matrix.run_tests
+        run: cargo test --release --target ${{ matrix.target }} --package ui --test ui_allocations -- --nocapture
+
       - name: Build release binary for smoke-test
         run: cargo build --release --package app --target ${{ matrix.target }}
 

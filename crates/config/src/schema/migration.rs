@@ -7,7 +7,7 @@ use super::dtos::CURRENT_SCHEMA_VERSION;
 type MigrationStepFn = fn(&mut Map<String, Value>);
 
 const MIGRATION_PIPELINE: &[(u32, MigrationStepFn)] =
-    &[(0, migrate_v0_to_v1), (1, migrate_v1_to_v2)];
+    &[(0, migrate_v0_to_v1), (1, migrate_v1_to_v2), (2, migrate_v2_to_v3)];
 
 pub(crate) fn parse_and_migrate_json<T>(
     raw_json: &str,
@@ -62,7 +62,7 @@ pub(crate) fn migrate_json_value(
 }
 
 fn migrate_v0_to_v1(obj: &mut Map<String, Value>) {
-    obj.insert("schema_version".to_owned(), Value::from(CURRENT_SCHEMA_VERSION));
+    obj.insert("schema_version".to_owned(), Value::from(1_u32));
     rename_key_if_target_missing(obj, "active_preset", "active_preset_name");
     upgrade_v0_preset_fields(obj);
     if let Some(Value::Array(presets)) = obj.get_mut("presets") {
@@ -75,6 +75,10 @@ fn migrate_v0_to_v1(obj: &mut Map<String, Value>) {
 }
 
 fn migrate_v1_to_v2(obj: &mut Map<String, Value>) {
+    obj.insert("schema_version".to_owned(), Value::from(2_u32));
+}
+
+fn migrate_v2_to_v3(obj: &mut Map<String, Value>) {
     obj.insert("schema_version".to_owned(), Value::from(CURRENT_SCHEMA_VERSION));
 }
 
@@ -157,5 +161,39 @@ mod tests {
         assert!(!dto.presets[0].respect_gitignore);
         assert!(dto.presets[0].minify_code);
         assert_eq!(dto.presets[0].large_file_threshold_bytes, 524_288);
+    }
+
+    #[test]
+    fn migrates_v2_to_v3_and_preserves_defaults_idempotently() {
+        let mut v2 = json!({
+            "schema_version": 2,
+            "active_preset_name": "Default",
+            "presets": [
+                {
+                    "name": "Default",
+                    "respect_gitignore": true,
+                    "template": {
+                        "include_file_tree": true
+                    }
+                }
+            ]
+        });
+        let mut warnings = Vec::new();
+        let ver_1 = migrate_json_value(&mut v2, &mut warnings).unwrap();
+        assert_eq!(ver_1, CURRENT_SCHEMA_VERSION);
+        assert!(warnings.is_empty());
+
+        let snapshot = v2.clone();
+        let ver_2 = migrate_json_value(&mut v2, &mut warnings).unwrap();
+        assert_eq!(ver_2, CURRENT_SCHEMA_VERSION);
+        assert_eq!(v2, snapshot);
+
+        let dto: GlobalConfigDto = parse_and_migrate_json(&v2.to_string(), &mut warnings).unwrap();
+        assert_eq!(dto.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            dto.presets[0].template.pack_content_mode,
+            core::preset::models::template::PackContentMode::Full
+        );
+        assert!(!dto.presets[0].dependencies.enabled);
     }
 }

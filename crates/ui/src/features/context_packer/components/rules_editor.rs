@@ -1,7 +1,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use core::preset::models::preset::Preset;
+use core::preset::models::preset::{
+    DependencyDirection, DependencyExpansionConfig, DependencyRenderMode, Preset,
+};
 use gpui::{
     App, ClickEvent, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -11,7 +13,7 @@ use crate::locale::UiLabels;
 use crate::shared::containers::form_controls::{render_checkbox_switch_row, render_segmented_tab};
 use crate::shared::primitives::badge::{Badge, BadgeVariant};
 use crate::shared::primitives::button::{ButtonVariant, UiButton};
-use crate::shared::primitives::icon::{UiIcon, render_icon};
+use crate::shared::primitives::icon::{UiIcon, render_icon, render_vector_checkbox};
 use crate::theme::{
     FONT_FAMILY_MONO, FONT_FAMILY_UI, ThemeTokens, active_theme, format_bytes_human,
 };
@@ -29,7 +31,17 @@ pub enum RuleToggleKind {
     FollowSymlinks,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyConfigAction {
+    ToggleEnabled,
+    SetMaxDepth(u8),
+    SetDirection(DependencyDirection),
+    SetRenderMode(DependencyRenderMode),
+}
+
 pub type RuleToggleCallback = Arc<dyn Fn(RuleToggleKind, &mut Window, &mut App) + 'static>;
+pub type DependencyConfigCallback =
+    Arc<dyn Fn(DependencyConfigAction, &mut Window, &mut App) + 'static>;
 pub type ChunkLimitSelectCallback = Arc<dyn Fn(Option<usize>, &mut Window, &mut App) + 'static>;
 pub type PopoverToggleCallback = Arc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -38,9 +50,11 @@ pub struct RulesEditorComponent {
     preset: Preset,
     popover_open: bool,
     active_prompts_count: usize,
+    auto_dep_count: usize,
     labels: &'static UiLabels,
     theme: &'static ThemeTokens,
     on_toggle_rule: Option<RuleToggleCallback>,
+    on_dependency_action: Option<DependencyConfigCallback>,
     on_select_chunk_limit: Option<ChunkLimitSelectCallback>,
     on_toggle_popover: Option<PopoverToggleCallback>,
     on_open_prompts_modal: Option<PopoverToggleCallback>,
@@ -62,9 +76,11 @@ impl RulesEditorComponent {
             preset,
             popover_open: false,
             active_prompts_count: 0,
+            auto_dep_count: 0,
             labels,
             theme: active_theme(),
             on_toggle_rule: None,
+            on_dependency_action: None,
             on_select_chunk_limit: None,
             on_toggle_popover: None,
             on_open_prompts_modal: None,
@@ -75,6 +91,23 @@ impl RulesEditorComponent {
     #[inline]
     pub const fn with_prompts_count(mut self, active_prompts_count: usize) -> Self {
         self.active_prompts_count = active_prompts_count;
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_auto_dep_count(mut self, auto_dep_count: usize) -> Self {
+        self.auto_dep_count = auto_dep_count;
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn on_dependency_action(
+        mut self,
+        handler: impl Fn(DependencyConfigAction, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_dependency_action = Some(Arc::new(handler));
         self
     }
 
@@ -142,7 +175,8 @@ impl RenderOnce for RulesEditorComponent {
             + usize::from(self.preset.minify_code)
             + usize::from(self.preset.normalize_line_endings)
             + usize::from(self.preset.template.include_file_tree)
-            + usize::from(self.preset.follow_symlinks);
+            + usize::from(self.preset.follow_symlinks)
+            + usize::from(self.preset.dependencies.enabled);
 
         let trigger_label =
             SharedString::from(format!("{} ({active_count})", labels.rules_short_title));
@@ -209,13 +243,22 @@ impl RenderOnce for RulesEditorComponent {
             prompts_btn = prompts_btn.on_click(move |ev, w, c| cb_clone(ev, w, c));
         }
 
-        let left_buttons = div()
+        let mut left_buttons = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(theme.spacing.xs))
             .child(trigger_btn)
             .child(prompts_btn);
+        if self.preset.dependencies.enabled {
+            let dep_badge_text = if self.auto_dep_count > 0 {
+                format!("{}: +{}", labels.tag_auto_dep, self.auto_dep_count)
+            } else {
+                labels.tag_auto_dep.to_owned()
+            };
+            left_buttons = left_buttons
+                .child(Badge::new(dep_badge_text, BadgeVariant::Accent).with_theme(theme));
+        }
 
         let inspector_drawer = if self.popover_open {
             self.render_categorized_filter_inspector().into_any_element()
@@ -343,6 +386,13 @@ impl RulesEditorComponent {
                 .child(render_inspector_switch_row(id, label, is_on, kind, theme, on_toggle));
         }
 
+        let deps_section = render_dependencies_inspector_section(
+            &self.preset.dependencies,
+            labels,
+            theme,
+            self.on_dependency_action.as_ref(),
+        );
+
         let chunks_row = render_chunk_size_selector(
             self.preset.template.max_chunk_bytes,
             labels,
@@ -351,6 +401,7 @@ impl RulesEditorComponent {
         );
 
         container
+            .child(deps_section)
             .child(
                 div()
                     .pt(px(theme.spacing.xs))
@@ -361,6 +412,159 @@ impl RulesEditorComponent {
             )
             .child(chunks_row)
     }
+}
+
+fn render_dependencies_inspector_section(
+    deps: &DependencyExpansionConfig,
+    labels: &'static UiLabels,
+    theme: &'static ThemeTokens,
+    on_action: Option<&DependencyConfigCallback>,
+) -> impl IntoElement + use<> {
+    let colors = &theme.colors;
+    let hover_bg = colors.bg_hover;
+    let is_on = deps.enabled;
+    let (check_background, check_border, check_foreground) = if is_on {
+        (colors.badge_accent.bg, colors.cyan, colors.cyan)
+    } else {
+        (colors.bg_elevated, colors.border_active, colors.text_muted)
+    };
+
+    let mut toggle_row = div()
+        .id("rule-auto-dependencies")
+        .w_full()
+        .h(px(theme.layout.control_height))
+        .px(px(theme.spacing.md))
+        .rounded(px(theme.radius.md))
+        .bg(colors.bg_panel)
+        .border_1()
+        .border_color(if is_on { colors.border_active } else { colors.border })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .font_family(FONT_FAMILY_UI)
+                .text_xs()
+                .text_color(if is_on { colors.text_primary } else { colors.text_secondary })
+                .child(labels.rule_auto_dependencies),
+        )
+        .child(render_vector_checkbox(
+            is_on,
+            false,
+            14.0,
+            check_background,
+            check_border,
+            check_foreground,
+            theme.radius.sm,
+        ));
+
+    if let Some(cb) = on_action {
+        let cb_clone = Arc::clone(cb);
+        toggle_row = toggle_row
+            .on_click(move |_ev, w, c| cb_clone(DependencyConfigAction::ToggleEnabled, w, c));
+    }
+
+    let mut section = div()
+        .w_full()
+        .pt(px(theme.spacing.xs))
+        .flex()
+        .flex_col()
+        .gap(px(theme.spacing.xs))
+        .child(
+            div()
+                .font_family(FONT_FAMILY_UI)
+                .text_xs()
+                .text_color(colors.text_muted)
+                .child(labels.rules_section_dependencies),
+        )
+        .child(toggle_row);
+
+    if is_on {
+        section = section.child(render_dependencies_controls_bar(deps, labels, theme, on_action));
+    }
+    section
+}
+
+fn render_dependencies_controls_bar(
+    deps: &DependencyExpansionConfig,
+    labels: &'static UiLabels,
+    theme: &'static ThemeTokens,
+    on_action: Option<&DependencyConfigCallback>,
+) -> impl IntoElement + use<> {
+    let colors = &theme.colors;
+    let mut depth_row = div().flex().flex_row().items_center().gap(px(2.0)).child(
+        div()
+            .font_family(FONT_FAMILY_UI)
+            .text_xs()
+            .text_color(colors.text_muted)
+            .child(labels.dep_depth_label),
+    );
+
+    for depth in [1_u8, 2, 3, 5] {
+        let mut btn = UiButton::new(("dep-depth", usize::from(depth)), format!("{depth}"))
+            .variant(ButtonVariant::FilterPill)
+            .with_theme(theme)
+            .active(deps.max_depth == depth);
+        if let Some(cb) = on_action {
+            let cb_clone = Arc::clone(cb);
+            btn = btn.on_click(move |_ev, w, c| {
+                cb_clone(DependencyConfigAction::SetMaxDepth(depth), w, c);
+            });
+        }
+        depth_row = depth_row.child(btn);
+    }
+
+    let mut dir_row = div().flex().flex_row().items_center().gap(px(2.0));
+    for &(id, title, dir) in &[
+        ("dep-dir-out", labels.dep_dir_outgoing, DependencyDirection::Outgoing),
+        ("dep-dir-in", labels.dep_dir_incoming, DependencyDirection::Incoming),
+        ("dep-dir-both", labels.dep_dir_both, DependencyDirection::Both),
+    ] {
+        let mut btn = UiButton::new(id, title)
+            .variant(ButtonVariant::FilterPill)
+            .with_theme(theme)
+            .active(deps.direction == dir);
+        if let Some(cb) = on_action {
+            let cb_clone = Arc::clone(cb);
+            btn = btn.on_click(move |_ev, w, c| {
+                cb_clone(DependencyConfigAction::SetDirection(dir), w, c);
+            });
+        }
+        dir_row = dir_row.child(btn);
+    }
+
+    let mut render_row = div().flex().flex_row().items_center().gap(px(2.0));
+    for &(id, title, mode) in &[
+        ("dep-mode-same", labels.dep_render_same, DependencyRenderMode::SameAsPrimary),
+        ("dep-mode-sigs", labels.dep_render_signatures, DependencyRenderMode::SignaturesOnly),
+    ] {
+        let mut btn = UiButton::new(id, title)
+            .variant(ButtonVariant::FilterPill)
+            .with_theme(theme)
+            .active(deps.render_mode == mode);
+        if let Some(cb) = on_action {
+            let cb_clone = Arc::clone(cb);
+            btn = btn.on_click(move |_ev, w, c| {
+                cb_clone(DependencyConfigAction::SetRenderMode(mode), w, c);
+            });
+        }
+        render_row = render_row.child(btn);
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(theme.spacing.xs))
+        .child(depth_row)
+        .child(dir_row)
+        .child(render_row)
 }
 
 fn render_inspector_switch_row(

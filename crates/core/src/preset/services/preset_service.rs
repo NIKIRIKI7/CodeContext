@@ -142,7 +142,9 @@ where
         project_root: &Path,
     ) -> Result<GlobalConfig, ConfigPortError> {
         let mut global = self.load_global_config();
-        let path_str = project_root.to_string_lossy();
+        let canonical =
+            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let path_str = canonical.to_string_lossy();
         if global.record_recent_project(&path_str) {
             self.repo.save_global(&global)?;
         }

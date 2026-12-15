@@ -155,8 +155,13 @@ impl MainWindowView {
         let labels = locale.labels();
         let submenu_open = self.state.read(cx).is_recent_submenu_open();
         let packer_snap = self.packer_state.read(cx);
-        let recent_paths = packer_snap.resolved_config().global_config.recent_projects.clone();
-        let active_path = packer_snap.project_root().map(|p| p.display().to_string());
+        let mut recent_paths = packer_snap.resolved_config().global_config.recent_projects.clone();
+        if recent_paths.is_empty() {
+            recent_paths = self.container.preset_service().load_global_config().recent_projects;
+        }
+        let active_path = packer_snap.project_root().map(|p| {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string()
+        });
 
         let packer_sel = self.packer_state.clone();
         let applier_sel = self.applier_state.clone();

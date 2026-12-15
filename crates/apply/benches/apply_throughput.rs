@@ -90,7 +90,7 @@ fn generate_unified_diff_stream(file_count: usize) -> String {
 
 #[divan::bench(
     args = ["canonical", "md_first_line_comment", "search_replace", "unified_diff"],
-    sample_count = 60
+    sample_count = 40
 )]
 fn bench_1_parse_formats_comparison(bencher: Bencher, format_kind: &str) {
     let file_count = 200;
@@ -127,7 +127,7 @@ fn bench_1b_pure_parser_only_throughput(bencher: Bencher, format_kind: &str) {
     });
 }
 
-#[divan::bench(args = [50, 250, 1000], sample_count = 40)]
+#[divan::bench(args = [50, 250, 1000], sample_count = 25)]
 fn bench_2_autofix_corrupted_stream_scaling(bencher: Bencher, file_count: usize) {
     let mut corrupted = String::from("Конечно! Вот исправленные файлы вашего проекта:\n\n");
     corrupted.push_str(&generate_canonical_stream(file_count));
@@ -226,7 +226,7 @@ fn bench_5_sandbox_validation_10k_paths(bencher: Bencher) {
     });
 }
 
-#[divan::bench(args = [10, 50], sample_count = 20)]
+#[divan::bench(args = [10, 50], sample_count = 10)]
 fn bench_6_transactional_apply_and_undo_io(bencher: Bencher, file_count: usize) {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

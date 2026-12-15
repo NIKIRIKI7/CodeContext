@@ -126,6 +126,7 @@ impl FlatTreeNode {
 #[derive(Debug, Clone, Default)]
 pub struct FlatTreeProjection {
     visible_nodes: Arc<[FlatTreeNode]>,
+    auto_dep_depths: Arc<[Option<u8>]>,
     total_indexed_files: usize,
     selected_files: usize,
 }
@@ -229,10 +230,17 @@ impl FlatTreeProjection {
         });
         candidates.truncate(TOP_HEAVY_FILES_LIMIT);
 
+        let has_auto_deps = project.auto_dependency_count() > 0;
         let mut nodes = Vec::with_capacity(candidates.len());
+        let mut auto_dep_depths =
+            Vec::with_capacity(if has_auto_deps { candidates.len() } else { 0 });
         for entry in candidates {
             let is_secret_unlocked = entry.kind == FileKind::Secret
                 && project.preset().is_secret_explicitly_allowed(&entry.rel_path);
+            if has_auto_deps {
+                auto_dep_depths
+                    .push(project.selection_origin_for_path(&entry.rel_path).auto_depth());
+            }
             nodes.push(FlatTreeNode {
                 path: entry.rel_path.clone(),
                 display_name: format_project_path_smart(&entry.rel_path, 38),
@@ -255,6 +263,7 @@ impl FlatTreeProjection {
         let selectable_total = count_selectable_entries(project);
         Self {
             visible_nodes: Arc::from(nodes),
+            auto_dep_depths: Arc::from(auto_dep_depths),
             total_indexed_files: selectable_total,
             selected_files: project.selected_files_count(),
         }
@@ -282,71 +291,86 @@ impl FlatTreeProjection {
         let mut nodes = Vec::with_capacity(initial_cap);
         let mut active_dir_stack: Vec<&str> = Vec::with_capacity(16);
         let mut dir_prefixes_buf: Vec<&str> = Vec::with_capacity(16);
+        let mut last_emitted_parent: Option<&str> = None;
+        let mut last_emitted_depth = 0_u8;
+        let can_count_single_pass = !has_query && collapsed_dirs.is_empty();
+        let mut single_pass_selectable = 0_usize;
         let mut idx = 0;
         while idx < entries.len() {
             let Some(entry) = entries.get(idx) else {
                 break;
             };
+            if can_count_single_pass {
+                let is_allowed_secret =
+                    has_allowed_secrets && preset.is_secret_explicitly_allowed(&entry.rel_path);
+                if entry.can_select(is_allowed_secret) {
+                    single_pass_selectable += 1;
+                }
+            }
             if has_query && !contains_ignore_ascii_case(&entry.rel_path, clean_query) {
                 idx += 1;
                 continue;
             }
-            let skipped_children = emit_parent_directories_for_entry(
-                idx,
-                project,
-                collapsed_dirs,
-                has_query,
-                has_transit_rules,
-                &mut active_dir_stack,
-                &mut dir_prefixes_buf,
-                &mut nodes,
-            );
-            if !has_query && skipped_children > 0 {
-                idx += skipped_children;
-                continue;
-            }
-            if !has_query && is_under_collapsed_dir(&entry.rel_path, collapsed_dirs) {
-                idx += 1;
-                continue;
-            }
-            let raw_depth = u8::try_from(dir_prefixes_buf.len()).unwrap_or(u8::MAX);
-            let file_name = match dir_prefixes_buf.last() {
-                Some(last_dir) => {
-                    entry.rel_path.get(last_dir.len() + 1..).unwrap_or(&entry.rel_path)
-                }
-                None => entry.rel_path.as_str(),
+            let (parent_dir, file_name) = match entry.rel_path.rfind('/') {
+                Some(pos) => (
+                    entry.rel_path.get(..pos).unwrap_or(""),
+                    entry.rel_path.get(pos + 1..).unwrap_or(&entry.rel_path),
+                ),
+                None => ("", entry.rel_path.as_str()),
             };
-            let skipped_transit = if has_transit_rules {
-                active_dir_stack.iter().filter(|anc| preset.is_excluded_transit_folder(anc)).count()
+            let depth = if last_emitted_parent == Some(parent_dir) {
+                last_emitted_depth
             } else {
-                0
+                let skipped_children = emit_parent_directories_for_entry(
+                    idx,
+                    project,
+                    collapsed_dirs,
+                    has_query,
+                    has_transit_rules,
+                    &mut active_dir_stack,
+                    &mut dir_prefixes_buf,
+                    &mut nodes,
+                );
+                if !has_query && skipped_children > 0 {
+                    last_emitted_parent = None;
+                    idx += skipped_children;
+                    continue;
+                }
+                if !has_query && is_under_collapsed_dir(&entry.rel_path, collapsed_dirs) {
+                    last_emitted_parent = None;
+                    idx += 1;
+                    continue;
+                }
+                let raw_depth = u8::try_from(dir_prefixes_buf.len()).unwrap_or(u8::MAX);
+                let skipped_transit = if has_transit_rules {
+                    active_dir_stack
+                        .iter()
+                        .filter(|anc| preset.is_excluded_transit_folder(anc))
+                        .count()
+                } else {
+                    0
+                };
+                let computed_depth =
+                    raw_depth.saturating_sub(u8::try_from(skipped_transit).unwrap_or(0));
+                last_emitted_parent = Some(parent_dir);
+                last_emitted_depth = computed_depth;
+                computed_depth
             };
-            let depth = raw_depth.saturating_sub(u8::try_from(skipped_transit).unwrap_or(0));
             let is_secret_unlocked = has_allowed_secrets
                 && entry.kind == FileKind::Secret
                 && preset.is_secret_explicitly_allowed(&entry.rel_path);
-            nodes.push(FlatTreeNode {
-                path: entry.rel_path.clone(),
-                display_name: file_name.to_owned(),
-                depth,
-                kind: TreeNodeKind::File {
-                    kind: entry.kind,
-                    size_bytes: entry.size_bytes,
-                    lock_reason: entry.lock_reason.clone(),
-                    is_secret_unlocked,
-                },
-                is_expanded: false,
-                check_state: if entry.is_selected {
-                    TriState::Checked
-                } else {
-                    TriState::Unchecked
-                },
-            });
+            nodes.push(build_file_leaf_node(entry, file_name, depth, is_secret_unlocked));
             idx += 1;
         }
-        let selectable_total = count_selectable_entries(project);
+        let auto_dep_depths = collect_auto_dep_depths(project, &nodes);
+        let selectable_total = if can_count_single_pass {
+            single_pass_selectable
+        } else {
+            count_selectable_entries(project)
+        };
         Self {
             visible_nodes: Arc::from(nodes),
+            auto_dep_depths: Arc::from(auto_dep_depths),
             total_indexed_files: selectable_total,
             selected_files: project.selected_files_count(),
         }
@@ -360,6 +384,11 @@ impl FlatTreeProjection {
     #[inline]
     pub fn visible_nodes_arc(&self) -> Arc<[FlatTreeNode]> {
         Arc::clone(&self.visible_nodes)
+    }
+
+    #[inline]
+    pub fn auto_dep_depths_arc(&self) -> Arc<[Option<u8>]> {
+        Arc::clone(&self.auto_dep_depths)
     }
 
     #[inline]
@@ -382,6 +411,40 @@ impl FlatTreeProjection {
             TriState::Indeterminate
         }
     }
+}
+
+#[inline]
+fn build_file_leaf_node(
+    entry: &FileEntry,
+    display_name: &str,
+    depth: u8,
+    is_secret_unlocked: bool,
+) -> FlatTreeNode {
+    FlatTreeNode {
+        path: entry.rel_path.clone(),
+        display_name: display_name.to_owned(),
+        depth,
+        kind: TreeNodeKind::File {
+            kind: entry.kind,
+            size_bytes: entry.size_bytes,
+            lock_reason: entry.lock_reason.clone(),
+            is_secret_unlocked,
+        },
+        is_expanded: false,
+        check_state: if entry.is_selected { TriState::Checked } else { TriState::Unchecked },
+    }
+}
+
+fn collect_auto_dep_depths(project: &Project, nodes: &[FlatTreeNode]) -> Vec<Option<u8>> {
+    if project.auto_dependency_count() == 0 {
+        return Vec::new();
+    }
+    nodes
+        .iter()
+        .map(|n| {
+            if n.is_dir() { None } else { project.selection_origin_for_path(&n.path).auto_depth() }
+        })
+        .collect()
 }
 
 fn count_selectable_entries(project: &Project) -> usize {
@@ -980,6 +1043,7 @@ impl RenderOnce for FileTreeComponent {
             .as_ref()
             .map(|m| render_tree_context_menu_overlay(m, labels, theme, &self.callbacks));
         let root_ctx_cb = self.callbacks.open_context_menu.clone();
+        let auto_dep_depths = self.projection.auto_dep_depths_arc();
         let callbacks = self.callbacks;
         let focused_index = self.focused_index;
         let renaming_state = self.renaming_target_and_draft;
@@ -997,12 +1061,14 @@ impl RenderOnce for FileTreeComponent {
                             .as_ref()
                             .filter(|(target, _)| target == &node.path)
                             .map(|(_, draft)| draft.as_str());
+                        let dep_depth = auto_dep_depths.get(row_idx).copied().flatten();
                         rows.push(render_tree_row(
                             row_idx,
                             node,
                             is_focused,
                             row_rename_draft,
                             (show_sizes, show_heatmap),
+                            dep_depth,
                             labels,
                             theme,
                             &callbacks,
@@ -1179,6 +1245,7 @@ fn render_tree_row(
     is_focused: bool,
     rename_draft: Option<&str>,
     size_opts: (bool, bool),
+    auto_dep_depth: Option<u8>,
     labels: &'static UiLabels,
     theme: &'static ThemeTokens,
     callbacks: &TreeCallbacks,
@@ -1189,8 +1256,14 @@ fn render_tree_row(
         f32::from(node.depth) * theme.layout.tree_indent_step + theme.layout.tree_indent_base;
     let (chevron_el, check_el, name_el) =
         build_tree_row_interactive_cells(row_idx, node, is_focused, rename_draft, theme, callbacks);
-    let (leading_icon, count_chip, size_label, secret_unlock_btn) =
-        render_node_metadata(row_idx, node, labels, theme, callbacks.toggle_secret_unlock.clone());
+    let (leading_icon, count_chip, size_label, secret_unlock_btn) = render_node_metadata(
+        row_idx,
+        node,
+        auto_dep_depth,
+        labels,
+        theme,
+        callbacks.toggle_secret_unlock.clone(),
+    );
     let hover_bg = colors.bg_hover;
     let row_bg =
         if is_focused || rename_draft.is_some() { colors.bg_elevated } else { colors.bg_panel };
@@ -1605,6 +1678,7 @@ fn build_tree_row_interactive_cells(
 fn render_node_metadata(
     row_idx: usize,
     node: &FlatTreeNode,
+    auto_dep_depth: Option<u8>,
     labels: &'static UiLabels,
     theme: &'static ThemeTokens,
     on_secret: Option<TreePathHandler>,
@@ -1652,7 +1726,18 @@ fn render_node_metadata(
                     .with_theme(theme)
                     .into_any_element(),
                 FileKind::SourceCode | FileKind::Configuration | FileKind::Documentation => {
-                    div().into_any_element()
+                    if let Some(depth) = auto_dep_depth {
+                        let dep_text = if depth > 1 {
+                            format!("{}·{depth}", labels.tag_auto_dep)
+                        } else {
+                            labels.tag_auto_dep.to_owned()
+                        };
+                        Badge::new(dep_text, BadgeVariant::Accent)
+                            .with_theme(theme)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }
                 }
             };
             let size_str = SharedString::from(format_bytes_human(*size_bytes));

@@ -1,19 +1,20 @@
 use std::collections::BTreeMap;
 
 use core::preset::models::preset::{
-    DEFAULT_LARGE_FILE_THRESHOLD_BYTES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_FILES, FolderOverrideMode,
-    RegexTemplateItem,
+    DEFAULT_DEP_MAX_ADDED_FILES, DEFAULT_DEP_MAX_DEPTH, DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_FILES, DependencyDirection, DependencyRenderMode,
+    DependencyUiBehavior, FolderOverrideMode, RegexTemplateItem,
 };
 use core::preset::models::resolution::{
     EditionProfile, FeatureFlags, KeymapConfig, TerminalCommandPreset, UiChromeConfig,
     default_terminal_command_presets,
 };
-use core::preset::models::template::{PromptBlockItem, SystemPromptMode};
+use core::preset::models::template::{PackContentMode, PromptBlockItem, SystemPromptMode};
 use serde::{Deserialize, Serialize};
 
 use super::templates::{config_defaults_bundle, filter_templates_bundle, prompt_templates_bundle};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -51,6 +52,14 @@ const fn default_large_file_threshold() -> u64 {
     DEFAULT_LARGE_FILE_THRESHOLD_BYTES
 }
 
+const fn default_dep_max_depth() -> u8 {
+    DEFAULT_DEP_MAX_DEPTH
+}
+
+const fn default_dep_max_added_files() -> usize {
+    DEFAULT_DEP_MAX_ADDED_FILES
+}
+
 fn default_header_prefix() -> String {
     prompt_templates_bundle().output_template.file_header_prefix.clone()
 }
@@ -81,6 +90,14 @@ fn default_comment_prefixes() -> Vec<String> {
 
 fn default_prompt_blocks_dto() -> Vec<PromptBlockItem> {
     prompt_templates_bundle().prompt_blocks.clone()
+}
+
+pub(crate) fn is_default_prompt_blocks(blocks: &[PromptBlockItem]) -> bool {
+    let defaults = default_prompt_blocks_dto();
+    if blocks.len() != defaults.len() || blocks.iter().any(|b| b.enabled) {
+        return false;
+    }
+    blocks == defaults.as_slice()
 }
 
 fn default_excluded_folder_names_dto() -> Vec<String> {
@@ -133,10 +150,15 @@ impl Default for ParserConfigDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutputTemplateDto {
+    #[serde(default)]
+    pub pack_content_mode: PackContentMode,
     pub include_file_tree: bool,
     #[serde(default)]
     pub system_prompt_preset: SystemPromptMode,
-    #[serde(default = "default_prompt_blocks_dto")]
+    #[serde(
+        default = "default_prompt_blocks_dto",
+        skip_serializing_if = "is_default_prompt_blocks"
+    )]
     pub prompt_blocks: Vec<PromptBlockItem>,
     pub preamble: String,
     #[serde(default = "default_header_prefix")]
@@ -153,6 +175,7 @@ pub struct OutputTemplateDto {
 impl Default for OutputTemplateDto {
     fn default() -> Self {
         Self {
+            pack_content_mode: PackContentMode::Full,
             include_file_tree: false,
             system_prompt_preset: SystemPromptMode::None,
             prompt_blocks: default_prompt_blocks_dto(),
@@ -282,6 +305,52 @@ pub struct FolderFiltersOverlayDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DependencyExpansionConfigDto {
+    pub enabled: bool,
+    #[serde(default = "default_dep_max_depth")]
+    pub max_depth: u8,
+    #[serde(default)]
+    pub direction: DependencyDirection,
+    #[serde(default = "default_dep_max_added_files")]
+    pub max_added_files: usize,
+    #[serde(default)]
+    pub render_mode: DependencyRenderMode,
+    #[serde(default)]
+    pub ui_behavior: DependencyUiBehavior,
+}
+
+impl Default for DependencyExpansionConfigDto {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_depth: DEFAULT_DEP_MAX_DEPTH,
+            direction: DependencyDirection::Outgoing,
+            max_added_files: DEFAULT_DEP_MAX_ADDED_FILES,
+            render_mode: DependencyRenderMode::SameAsPrimary,
+            ui_behavior: DependencyUiBehavior::MarkAutoInTree,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DependencyExpansionOverlayDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<DependencyDirection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_added_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_mode: Option<DependencyRenderMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_behavior: Option<DependencyUiBehavior>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PresetDto {
     #[serde(default = "default_preset_name")]
     pub name: String,
@@ -296,6 +365,8 @@ pub struct PresetDto {
     pub filters: FileFiltersDto,
     #[serde(default)]
     pub folder_filters: FolderFiltersDto,
+    #[serde(default)]
+    pub dependencies: DependencyExpansionConfigDto,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub explicitly_allowed_secrets: Vec<String>,
     #[serde(default = "default_max_depth")]
@@ -321,6 +392,7 @@ impl Default for PresetDto {
             exclude_globs: Vec::new(),
             filters: FileFiltersDto::default(),
             folder_filters: FolderFiltersDto::default(),
+            dependencies: DependencyExpansionConfigDto::default(),
             explicitly_allowed_secrets: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             max_files: DEFAULT_MAX_FILES,
@@ -393,6 +465,8 @@ impl Default for GlobalConfigDto {
 #[serde(default)]
 pub struct TemplateOverlayDto {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_content_mode: Option<PackContentMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub include_file_tree: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt_preset: Option<SystemPromptMode>,
@@ -437,6 +511,8 @@ pub struct ProjectOverlayDto {
     pub filters: Option<FileFiltersOverlayDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_filters: Option<FolderFiltersOverlayDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<DependencyExpansionOverlayDto>,
     #[serde(default, skip_serializing)]
     pub explicitly_allowed_secrets: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -465,6 +541,7 @@ impl Default for ProjectOverlayDto {
             exclude_globs: None,
             filters: None,
             folder_filters: None,
+            dependencies: None,
             explicitly_allowed_secrets: Vec::new(),
             max_depth: None,
             max_files: None,

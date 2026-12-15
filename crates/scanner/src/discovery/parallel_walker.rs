@@ -206,11 +206,11 @@ impl IgnoreFileScanner {
                 if let Ok(dir_entry) = entry
                     && dir_entry.file_type().is_some_and(|ft| ft.is_file())
                 {
-                    let abs_path = dir_entry.into_path();
-                    if abs_path.file_name().is_some_and(|n| n == ".gitignore" || n == ".ignore") {
+                    if dir_entry.file_name() == ".gitignore" || dir_entry.file_name() == ".ignore" {
                         return WalkState::Continue;
                     }
-                    let size_bytes = abs_path.metadata().map_or(0, |m| m.len());
+                    let size_bytes = dir_entry.metadata().map_or(0, |m| m.len());
+                    let abs_path = dir_entry.into_path();
                     let rel_path = normalize_rel_path(&abs_path, &root);
                     sender.batch.push(ScannedFile { abs_path, rel_path, size_bytes });
                 }
@@ -339,9 +339,11 @@ impl FileScannerPort for IgnoreFileScanner {
             return Err(ScannerPortError::Cancelled);
         }
 
-        let mut all_entries = Vec::new();
+        let batches: Vec<WalkBatchPayload> = rx.into_iter().collect();
+        let total_entries: usize = batches.iter().map(|b| b.entries.len()).sum();
+        let mut all_entries = Vec::with_capacity(total_entries);
         let mut all_anomalies = Vec::new();
-        for payload in rx {
+        for payload in batches {
             all_entries.extend(payload.entries);
             all_anomalies.extend(payload.anomalies);
         }

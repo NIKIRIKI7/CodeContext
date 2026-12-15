@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use core::preset::models::template::{
     DEFAULT_FILE_FOOTER, DEFAULT_FILE_HEADER_PREFIX, OutputTemplate, ParserConfig,
 };
@@ -35,7 +37,7 @@ pub(crate) fn autofix_response_with_config(
     let replace_marker = config.search_replace_markers.replace_footer.as_str();
 
     let normalized = normalize_glued_code_fences(raw);
-    let mut current = normalized.as_str();
+    let mut current: &str = normalized.as_ref();
     let mut preamble_stripped = false;
 
     for _ in 0..2 {
@@ -184,7 +186,24 @@ fn rfind_last_canonical_header(haystack: &str, primary_prefix: &str) -> Option<u
     best
 }
 
-fn normalize_glued_code_fences(input: &str) -> String {
+fn has_glued_code_fence(input: &str) -> bool {
+    if !input.contains(CODE_FENCE) {
+        return false;
+    }
+    input.lines().any(|raw_line| {
+        let trimmed_end = raw_line.trim_end_matches('\r');
+        let trimmed = trimmed_end.trim_start();
+        !trimmed.starts_with(CODE_FENCE)
+            && trimmed_end.ends_with(CODE_FENCE)
+            && !trimmed_end.contains('\"')
+            && !trimmed_end.contains('\'')
+    })
+}
+
+fn normalize_glued_code_fences(input: &str) -> Cow<'_, str> {
+    if !has_glued_code_fence(input) {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len() + 32);
     for line in input.split_inclusive('\n') {
         let trimmed_end = line.trim_end_matches(['\r', '\n']);
@@ -204,7 +223,7 @@ fn normalize_glued_code_fences(input: &str) -> String {
             out.push_str(line);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 pub(crate) fn rfind_line_start_marker(haystack: &str, marker: &str) -> Option<usize> {

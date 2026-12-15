@@ -30,6 +30,7 @@ struct ConfigBenchFixture {
     loader: LayeredConfigLoader,
     project_with_local_cfg: PathBuf,
     project_without_local_cfg: PathBuf,
+    project_with_v2_cfg: PathBuf,
     project_with_legacy_v0_cfg: PathBuf,
     project_with_oversized_cfg: PathBuf,
 }
@@ -58,10 +59,23 @@ fn setup_fixture() -> ConfigBenchFixture {
     fs::write(
         project_with_local_cfg.join(PROJECT_CONFIG_FILE_NAME),
         r#"{
-            "schema_version": 1,
+            "schema_version": 3,
             "minify_code": true,
             "include_globs": ["crates/**"],
             "exclude_globs": ["legacy/**"],
+            "dependencies": { "enabled": true, "max_depth": 2 },
+            "template": { "pack_content_mode": "full", "include_file_tree": true }
+        }"#,
+    )
+    .unwrap();
+
+    let project_with_v2_cfg = temp.path().join("proj_v2");
+    fs::create_dir_all(&project_with_v2_cfg).unwrap();
+    fs::write(
+        project_with_v2_cfg.join(PROJECT_CONFIG_FILE_NAME),
+        r#"{
+            "schema_version": 2,
+            "minify_code": true,
             "template": { "include_file_tree": true }
         }"#,
     )
@@ -93,13 +107,14 @@ fn setup_fixture() -> ConfigBenchFixture {
         loader,
         project_with_local_cfg,
         project_without_local_cfg,
+        project_with_v2_cfg,
         project_with_legacy_v0_cfg,
         project_with_oversized_cfg,
     }
 }
 
 /// 1. Полное разрешение 3 уровней каскада с диска (`Defaults -> Global JSON -> .ctxpack.json`).
-#[divan::bench(sample_count = 100)]
+#[divan::bench(sample_count = 60)]
 fn bench_1_headless_cascade_full_3_layers(bencher: Bencher) {
     let fixture = setup_fixture();
     bencher.bench_local(|| {
@@ -112,7 +127,7 @@ fn bench_1_headless_cascade_full_3_layers(bencher: Bencher) {
 }
 
 /// 2. Быстрый путь, когда в папке проекта нет `.ctxpack.json` (1 `stat` промах + `Global JSON`).
-#[divan::bench(sample_count = 100)]
+#[divan::bench(sample_count = 60)]
 fn bench_2_headless_missing_local_config(bencher: Bencher) {
     let fixture = setup_fixture();
     bencher.bench_local(|| {
@@ -124,14 +139,14 @@ fn bench_2_headless_missing_local_config(bencher: Bencher) {
     });
 }
 
-/// 3. Сравнение прямой десериализации `v1` (`Zero-Overhead Schema Check`) против миграции `v0 -> v1`.
-#[divan::bench(args = ["v1_fast_path", "v0_migration_fallback"], sample_count = 100)]
-fn bench_3_schema_v1_vs_v0_migration(bencher: Bencher, mode: &str) {
+/// 3. Сравнение прямой десериализации `v3` (`Zero-Overhead Schema Check`) против миграций `v2`/`v0`.
+#[divan::bench(args = ["v3_fast_path", "v2_migration", "v0_migration_fallback"], sample_count = 60)]
+fn bench_3_schema_v3_vs_migrations(bencher: Bencher, mode: &str) {
     let fixture = setup_fixture();
-    let target_dir = if mode == "v1_fast_path" {
-        &fixture.project_with_local_cfg
-    } else {
-        &fixture.project_with_legacy_v0_cfg
+    let target_dir = match mode {
+        "v3_fast_path" => &fixture.project_with_local_cfg,
+        "v2_migration" => &fixture.project_with_v2_cfg,
+        _ => &fixture.project_with_legacy_v0_cfg,
     };
 
     bencher.bench_local(|| {
@@ -142,7 +157,7 @@ fn bench_3_schema_v1_vs_v0_migration(bencher: Bencher, mode: &str) {
 }
 
 /// 4. Мгновенное отсечение аномального `.ctxpack.json` (> 1 МБ) по `fs::metadata` без чтения в ОЗУ.
-#[divan::bench(sample_count = 100)]
+#[divan::bench(sample_count = 60)]
 fn bench_4_oversized_config_guard_zero_read_alloc(bencher: Bencher) {
     let fixture = setup_fixture();
     bencher.bench_local(|| {

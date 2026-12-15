@@ -12,14 +12,20 @@
 
 use std::fs;
 
-use config::{CURRENT_SCHEMA_VERSION, LayeredConfigLoader, ProjectOverlayDto, TemplateOverlayDto};
+use config::{
+    CURRENT_SCHEMA_VERSION, DependencyExpansionOverlayDto, LayeredConfigLoader, ProjectOverlayDto,
+    TemplateOverlayDto,
+};
 use core::packing::services::secret_guard::SecretGuard;
 use core::preset::models::preset::{
-    MAX_ALLOWED_MAX_DEPTH, MAX_ALLOWED_MAX_FILES, MAX_CONFIG_FILE_BYTES,
-    MAX_LARGE_FILE_THRESHOLD_BYTES, MIN_ALLOWED_CHUNK_BYTES, MIN_ALLOWED_MAX_DEPTH,
-    MIN_ALLOWED_MAX_FILES, MIN_LARGE_FILE_THRESHOLD_BYTES, PROJECT_CONFIG_FILE_NAME, Preset,
+    DependencyDirection, DependencyRenderMode, DependencyUiBehavior, MAX_ALLOWED_DEP_ADDED_FILES,
+    MAX_ALLOWED_DEP_DEPTH, MAX_ALLOWED_MAX_DEPTH, MAX_ALLOWED_MAX_FILES, MAX_CONFIG_FILE_BYTES,
+    MAX_LARGE_FILE_THRESHOLD_BYTES, MIN_ALLOWED_CHUNK_BYTES, MIN_ALLOWED_DEP_ADDED_FILES,
+    MIN_ALLOWED_DEP_DEPTH, MIN_ALLOWED_MAX_DEPTH, MIN_ALLOWED_MAX_FILES,
+    MIN_LARGE_FILE_THRESHOLD_BYTES, PROJECT_CONFIG_FILE_NAME, Preset,
 };
 use core::preset::models::resolution::{ConfigOrigin, ConfigWarning, GlobalConfig};
+use core::preset::models::template::PackContentMode;
 use core::preset::ports::config_repo::ConfigRepositoryPort;
 use core::preset::services::preset_service::PresetService;
 use core::shared_kernel::fs::file_kind::FileKind;
@@ -257,6 +263,74 @@ fn cascade_6_schema_v2_folder_filters_and_file_filters_merge_and_normalize() {
     assert!(!sec_tpl.binary_extensions.is_empty());
 }
 
+#[test]
+fn cascade_8_prompt_templates_bundle_covers_every_core_default_block() {
+    use core::preset::models::template::default_prompt_blocks;
+
+    let bundle = config::prompt_templates_bundle();
+    let core_blocks = default_prompt_blocks();
+
+    let bundle_ids: Vec<&str> =
+        bundle.prompt_blocks.iter().map(|block| block.id.as_str()).collect();
+    let core_ids: Vec<&str> = core_blocks.iter().map(|block| block.id.as_str()).collect();
+    assert_eq!(
+        bundle_ids, core_ids,
+        "assets/prompt_templates.json must list the same blocks, in the same order, as \
+         core::default_prompt_blocks()"
+    );
+
+    for (bundle_block, core_block) in bundle.prompt_blocks.iter().zip(core_blocks.iter()) {
+        assert_eq!(bundle_block.title, core_block.title);
+        assert_eq!(bundle_block.category, core_block.category);
+        assert!(!bundle_block.content.is_empty());
+    }
+}
+
+#[test]
+fn cascade_7_schema_v3_pack_content_mode_and_dependency_expansion_merge_and_clamp() {
+    let temp = TempDir::new().unwrap();
+    let global_path = temp.path().join("global/config.json");
+    let project_root = temp.path().join("project_v3");
+    fs::create_dir_all(&project_root).unwrap();
+
+    let v3_json = r#"{
+        "schema_version": 3,
+        "template": {
+            "pack_content_mode": "tree_only"
+        },
+        "dependencies": {
+            "enabled": true,
+            "max_depth": 0,
+            "direction": "both",
+            "max_added_files": 9999,
+            "render_mode": "signatures_only",
+            "ui_behavior": "expand_on_pack_only"
+        }
+    }"#;
+    fs::write(project_root.join(PROJECT_CONFIG_FILE_NAME), v3_json).unwrap();
+
+    let loader = LayeredConfigLoader::with_global_config_path(global_path);
+    let resolved = loader.resolve_for_project(Some(&project_root));
+
+    let eff = &resolved.effective_preset;
+    assert_eq!(eff.template.pack_content_mode, PackContentMode::TreeOnly);
+    assert!(eff.dependencies.enabled);
+    assert_eq!(eff.dependencies.max_depth, MIN_ALLOWED_DEP_DEPTH);
+    assert_eq!(eff.dependencies.direction, DependencyDirection::Both);
+    assert_eq!(eff.dependencies.max_added_files, MAX_ALLOWED_DEP_ADDED_FILES);
+    assert_eq!(eff.dependencies.render_mode, DependencyRenderMode::SignaturesOnly);
+    assert_eq!(eff.dependencies.ui_behavior, DependencyUiBehavior::ExpandOnPackOnly);
+
+    assert!(resolved.warnings.iter().any(|w| matches!(
+        w,
+        ConfigWarning::ParameterClamped { field, .. } if field == "dependencies.max_depth"
+    )));
+    assert!(resolved.warnings.iter().any(|w| matches!(
+        w,
+        ConfigWarning::ParameterClamped { field, .. } if field == "dependencies.max_added_files"
+    )));
+}
+
 // ============================================================================
 // ЧАСТЬ 2: PROPERTY-BASED ФАЗЗИНГ ИНВАРИАНТОВ (PROPTEST)
 // ============================================================================
@@ -337,5 +411,41 @@ proptest! {
         if let Some(chunk_len) = eff.template.max_chunk_bytes {
             prop_assert!(chunk_len >= MIN_ALLOWED_CHUNK_BYTES);
         }
+    }
+
+    #[test]
+    fn prop_3_dependency_expansion_limits_are_always_clamped_to_safe_bounds(
+        raw_dep_depth in any::<u8>(),
+        raw_dep_added in any::<usize>(),
+    ) {
+        let temp = TempDir::new().unwrap();
+        let global_path = temp.path().join("config.json");
+        let project_root = temp.path().join("proj");
+        fs::create_dir_all(&project_root).unwrap();
+
+        let overlay = ProjectOverlayDto {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            dependencies: Some(DependencyExpansionOverlayDto {
+                enabled: Some(true),
+                max_depth: Some(raw_dep_depth),
+                max_added_files: Some(raw_dep_added),
+                ..DependencyExpansionOverlayDto::default()
+            }),
+            ..ProjectOverlayDto::default()
+        };
+        fs::write(
+            project_root.join(PROJECT_CONFIG_FILE_NAME),
+            serde_json::to_string(&overlay).unwrap(),
+        )
+        .unwrap();
+
+        let loader = LayeredConfigLoader::with_global_config_path(global_path);
+        let (eff, _, _) = loader.resolve_headless_preset(&project_root);
+
+        prop_assert!((MIN_ALLOWED_DEP_DEPTH..=MAX_ALLOWED_DEP_DEPTH).contains(&eff.dependencies.max_depth));
+        prop_assert!(
+            (MIN_ALLOWED_DEP_ADDED_FILES..=MAX_ALLOWED_DEP_ADDED_FILES)
+                .contains(&eff.dependencies.max_added_files)
+        );
     }
 }

@@ -17,17 +17,24 @@ pub(crate) fn read_text_file(path: &Path) -> Result<Option<String>> {
         return Ok(Some(String::new()));
     }
 
-    let mut probe = [0_u8; BINARY_PROBE_BYTES];
-    let probe_to_read = file_len.min(BINARY_PROBE_BYTES);
-    let probe_buf = probe.get_mut(..probe_to_read).context("Invalid probe buffer slice")?;
-    file.read_exact(probe_buf).with_context(|| path.display().to_string())?;
+    if file_len <= BINARY_PROBE_BYTES {
+        let mut bytes = vec![0_u8; file_len];
+        file.read_exact(&mut bytes).with_context(|| path.display().to_string())?;
+        if memchr(0, &bytes).is_some() {
+            return Ok(None);
+        }
+        return Ok(String::from_utf8(bytes).ok());
+    }
 
-    if memchr(0, probe_buf).is_some() {
+    let mut probe = [0_u8; BINARY_PROBE_BYTES];
+    file.read_exact(&mut probe).with_context(|| path.display().to_string())?;
+
+    if memchr(0, &probe).is_some() {
         return Ok(None);
     }
 
     let mut bytes = Vec::with_capacity(file_len);
-    bytes.extend_from_slice(probe_buf);
+    bytes.extend_from_slice(&probe);
     file.read_to_end(&mut bytes).with_context(|| path.display().to_string())?;
 
     Ok(String::from_utf8(bytes).ok())

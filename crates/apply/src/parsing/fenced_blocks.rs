@@ -437,9 +437,13 @@ fn parse_canonical_blocks(
     let mut files = Vec::with_capacity(estimated_files);
     let mut search_from = 0;
 
-    while let Some((header_start, matched_prefix)) =
-        find_next_canonical_header(input, header_prefix, has_create_headers, search_from)
-    {
+    while let Some(tail) = input.get(search_from..) {
+        let Some((rel_header_start, matched_prefix)) =
+            find_next_canonical_header(tail, header_prefix, has_create_headers, 0)
+        else {
+            break;
+        };
+        let header_start = search_from + rel_header_start;
         let path_start = header_start + matched_prefix.len();
         let Some(rest) = input.get(path_start..) else {
             break;
@@ -494,6 +498,12 @@ fn parse_canonical_blocks(
                 });
             }
             search_from = body_start + end_offset + consumed_marker_len;
+            if consumed_marker_len > 0
+                && let Some(after_footer) = input.get(search_from..)
+                && let Some(nl_rel) = after_footer.find('\n')
+            {
+                search_from += nl_rel + 1;
+            }
         } else {
             let cleaned_body = strip_redundant_inner_code_fence(body_rest);
             let is_sr_body = (cleaned_body.contains(&config.search_replace_markers.search_header)
