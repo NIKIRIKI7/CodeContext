@@ -2,8 +2,9 @@ name: CI & Multi-Platform Build Matrix
 
 on:
   push:
-    branches: ["main", "master", "develop"]
+    branches: ["main", "master", "develop", "dev"]
   pull_request:
+    branches: ["main", "master", "develop", "dev"]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +12,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,10 +36,9 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
             libfontconfig1-dev libfreetype6-dev libx11-dev libxcursor-dev libxi-dev
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Install Rust toolchain (pinned in rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned via rust-toolchain.toml
         with:
-          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
@@ -137,10 +137,9 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
             libfontconfig1-dev libfreetype6-dev libx11-dev libxcursor-dev libxi-dev
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Install Rust toolchain (pinned in rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned via rust-toolchain.toml
         with:
-          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Setup sccache compiler cache
@@ -223,11 +222,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
+      - name: Install Rust toolchain (pinned in rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned via rust-toolchain.toml
 
       - name: Verify Core, Config, Scanner & Apply Subdomains
         shell: sh
         run: cargo test --locked -p core -p config -p scanner -p apply
+
+  ci-gate:
+    name: CI Gate
+    needs: [quality-gate, test-and-release-build, linux-distros-matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce all required CI jobs succeeded
+        run: |
+          echo "quality-gate=${{ needs.quality-gate.result }}"
+          echo "test-and-release-build=${{ needs.test-and-release-build.result }}"
+          echo "linux-distros-matrix=${{ needs.linux-distros-matrix.result }}"
+          test "${{ needs.quality-gate.result }}" = "success"
+          test "${{ needs.test-and-release-build.result }}" = "success"
+          test "${{ needs.linux-distros-matrix.result }}" = "success" || test "${{ needs.linux-distros-matrix.result }}" = "skipped"

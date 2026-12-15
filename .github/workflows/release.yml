@@ -133,10 +133,9 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
             libfontconfig1-dev libfreetype6-dev libx11-dev libxcursor-dev libxi-dev
 
-      - name: Install Rust stable toolchain with LLVM PGO tools
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Install Rust toolchain with LLVM PGO tools (pinned in rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned via rust-toolchain.toml
         with:
-          toolchain: stable
           targets: ${{ matrix.target }}
           components: llvm-tools-preview
 

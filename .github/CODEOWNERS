@@ -1,0 +1,5 @@
+* @NIKIRIKI7
+/rust-toolchain.toml @NIKIRIKI7
+/.github/ @NIKIRIKI7
+/crates/core/ @NIKIRIKI7
+/crates/app/tests/architecture.rs @NIKIRIKI7
