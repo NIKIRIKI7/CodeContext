@@ -239,14 +239,10 @@ impl ContextPackerState {
         self.scan_generation = self.scan_generation.wrapping_add(1);
         self.ui_status.copied_recently = false;
 
-        let previous_deselected: HashSet<String> = self
-            .project
-            .as_ref()
-            .filter(|p| p.root() == root.as_path())
-            .map(|p| {
+        let previous_deselected: HashSet<String> =
+            self.project.as_ref().filter(|p| p.root() == root.as_path()).map_or_default(|p| {
                 p.entries().iter().filter(|e| !e.is_selected).map(|e| e.rel_path.clone()).collect()
-            })
-            .unwrap_or_default();
+            });
 
         let preset = self.resolved_config.effective_preset.clone();
         let from_untrusted = self.resolved_config.from_untrusted_project_config();

@@ -246,7 +246,7 @@ impl ChangeApplierState {
     }
 
     pub fn backup_snapshots(&self) -> Vec<BackupSnapshotInfo> {
-        self.project_root.as_deref().map(AppContainer::list_backups).unwrap_or_default()
+        self.project_root.as_deref().map_or_default(AppContainer::list_backups)
     }
 
     pub fn restore_snapshot_by_id(&mut self, snapshot_id: &str) -> Result<usize, String> {

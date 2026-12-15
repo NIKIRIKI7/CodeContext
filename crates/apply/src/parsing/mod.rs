@@ -354,9 +354,8 @@ impl ApplierPort for ResponseApplier {
             });
         }
 
-        let dirty_git_files = project_root
-            .map(|root| check_dirty_git_files(root, &valid_rel_paths))
-            .unwrap_or_default();
+        let dirty_git_files =
+            project_root.map_or_default(|root| check_dirty_git_files(root, &valid_rel_paths));
 
         ApplyPlan::new(items, dirty_git_files, false, false)
     }

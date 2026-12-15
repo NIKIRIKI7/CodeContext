@@ -203,8 +203,7 @@ impl RenderOnce for WarningBanner {
             || SharedString::from("⚠"),
             |item| SharedString::from(format!("⚠ {} ({})", item.title, self.items.len())),
         );
-        let summary_detail =
-            first.map(|item| SharedString::from(item.detail.clone())).unwrap_or_default();
+        let summary_detail = first.map_or_default(|item| SharedString::from(item.detail.clone()));
 
         let mut header_row = div()
             .w_full()
