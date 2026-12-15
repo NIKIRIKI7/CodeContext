@@ -3,7 +3,7 @@
 ## Принцип работы
 
 1. **Запрещены прямые пуши в `main` и `dev`**: любые изменения попадают в защищённые ветки только через Pull Request.
-2. **Свежий тулчейн**: версия компилятора, `rustfmt` и `clippy` закреплена в `rust-toolchain.toml` (`1.100.1`). Локальное окружение (`rustup`) и GitHub Actions используют идентичную версию без дрейфа.
+2. **Свежий тулчейн**: `rust-toolchain.toml` указывает `channel = "stable"` (последняя стабильная версия). Благодаря этому локальное окружение (`rustup`) и GitHub Actions (`dtolnay/rust-toolchain`) используют один и тот же последний стабильный компилятор, `rustfmt` и `clippy` без ручного пина версии и дрейфа.
 3. **Единый обязательный чек**: джоб `CI Gate` (`ci-gate`) в `.github/workflows/ci.yml` агрегирует `quality-gate`, `test-and-release-build` и (если запускался) `linux-distros-matrix`.
 
 ## Поток веток

@@ -37,7 +37,7 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libx11-dev libxcursor-dev libxi-dev
 
       - name: Install Rust toolchain (pinned in rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned via rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # latest stable (matches rust-toolchain.toml channel = "stable")
         with:
           components: rustfmt, clippy
 
@@ -138,7 +138,7 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libx11-dev libxcursor-dev libxi-dev
 
       - name: Install Rust toolchain (pinned in rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned via rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # latest stable (matches rust-toolchain.toml channel = "stable")
         with:
           targets: ${{ matrix.target }}
 
@@ -223,7 +223,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Rust toolchain (pinned in rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned via rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # latest stable (matches rust-toolchain.toml channel = "stable")
 
       - name: Verify Core, Config, Scanner & Apply Subdomains
         shell: sh
