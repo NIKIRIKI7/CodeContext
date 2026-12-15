@@ -14,6 +14,8 @@ use core::preset::models::template::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::dtos::CURRENT_SCHEMA_VERSION;
+
 pub const EMBEDDED_CONFIG_DEFAULTS_JSON: &str =
     include_str!("../../../../assets/config_defaults.json");
 pub const EMBEDDED_FILTER_TEMPLATES_JSON: &str =
@@ -78,7 +80,7 @@ pub struct ConfigDefaultsBundleDto {
 impl Default for ConfigDefaultsBundleDto {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: CURRENT_SCHEMA_VERSION,
             active_preset_name: "Default".to_owned(),
             global_hotkey: DEFAULT_GLOBAL_HOTKEY.to_owned(),
             hotkey_cycle_presets: vec![

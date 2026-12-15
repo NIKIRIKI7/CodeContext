@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "active_preset_name": "Default",
   "global_hotkey": "Ctrl+K",
   "hotkey_cycle_presets": [
