@@ -630,7 +630,23 @@ fn clamp_dependency_config(
     }
 }
 
+fn ensure_builtin_prompt_blocks(blocks: &mut Vec<core::preset::models::template::PromptBlockItem>) {
+    let builtin_blocks = &super::templates::prompt_templates_bundle().prompt_blocks;
+    if blocks.is_empty() {
+        blocks.clone_from(builtin_blocks);
+        return;
+    }
+
+    for builtin in builtin_blocks {
+        if !blocks.iter().any(|existing| existing.id == builtin.id) {
+            blocks.push(builtin.clone());
+        }
+    }
+}
+
 fn sanitize_template(template: &mut OutputTemplate, warnings: &mut Vec<ConfigWarning>) {
+    ensure_builtin_prompt_blocks(&mut template.prompt_blocks);
+
     if template.file_header_prefix.trim().is_empty() {
         DEFAULT_FILE_HEADER_PREFIX.clone_into(&mut template.file_header_prefix);
     }
