@@ -13,6 +13,15 @@
 
 ---
 
+## [0.4.2] - 2026-12-16
+
+### Исправлено (Fixed)
+- **Релизный workflow (`.github/workflows/release.yml`)**: релизная сборка теперь запускается только по тегу `v*.*.*` (без дублирующего триггера на push в `main`), а `concurrency` использует общую группу `release` с `cancel-in-progress: false`, чтобы push тега и ветки не запускали два параллельных релиза и не отменяли задачи.
+- **Стабильные раннеры macOS (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: сборка Apple Silicon закреплена за `macos-15` (arm64), Intel — за `macos-15-intel`, а универсальная сборка macOS выполняется на `macos-15-intel`, что снижает конкуренцию за дефицитные macOS arm64 раннеры.
+- **Синхронизация версии (`Cargo.lock`)**: workspace-крейты в `Cargo.lock` приведены к `0.4.2`.
+
+---
+
 ## [0.4.1] - 2026-12-16
 
 ### Исправлено (Fixed)

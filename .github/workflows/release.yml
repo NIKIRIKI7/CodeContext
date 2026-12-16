@@ -4,26 +4,14 @@ on:
   push:
     tags:
       - "v*.*.*"
-    branches:
-      - "main"
-      - "master"
-    paths:
-      - "VERSION"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "CHANGELOG.md"
-      - "CHANGELOG.en.md"
-      - "crates/**"
-      - "assets/**"
-      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -88,7 +76,7 @@ jobs:
             enable_msi: false
             rustflags: "-C llvm-args=-inline-threshold=400 -C llvm-args=-unroll-threshold=300 -C force-frame-pointers=no -C symbol-mangling-version=v0 -C link-arg=-Wl,--gc-sections,-O3"
           - label: macOS Apple Silicon (.tar.gz, .zip, .dmg, .pkg)
-            os: macos-latest
+            os: macos-15
             target: aarch64-apple-darwin
             platform: macos-arm64
             bin_name: app
@@ -101,7 +89,7 @@ jobs:
             enable_msi: false
             rustflags: "-C target-cpu=apple-m1 -C llvm-args=-inline-threshold=400 -C llvm-args=-unroll-threshold=300 -C force-frame-pointers=no -C symbol-mangling-version=v0 -C link-arg=-Wl,-dead_strip"
           - label: macOS Intel x86_64 (.tar.gz, .zip, .dmg, .pkg)
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             platform: macos-x64
             bin_name: app
@@ -436,7 +424,7 @@ jobs:
   build-macos-universal:
     name: Release (macOS Universal2 .dmg, .pkg, .zip, .tar.gz)
     needs: build-release-artifacts
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

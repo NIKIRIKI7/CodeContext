@@ -117,13 +117,13 @@ jobs:
             artifact_name: codecontext-linux-arm64
             run_tests: true
           - label: macOS Apple Silicon (aarch64)
-            os: macos-latest
+            os: macos-15
             target: aarch64-apple-darwin
             bin_name: app
             artifact_name: codecontext-macos-arm64
             run_tests: true
           - label: macOS Intel (x86_64)
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             bin_name: app
             artifact_name: codecontext-macos-x64

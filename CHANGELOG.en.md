@@ -13,6 +13,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.4.2] - 2026-12-16
+
+### Fixed
+- **Release workflow (`.github/workflows/release.yml`)**: release builds are now triggered only by tags matching `v*.*.*` (removed the duplicate `main`/`master` push trigger), and `concurrency` uses a shared `release` group with `cancel-in-progress: false`, so a tag push and branch push no longer start two parallel releases or cancel jobs.
+- **Stable macOS runners (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Apple Silicon builds are pinned to `macos-15` (arm64), Intel builds to `macos-15-intel`, and the macOS universal build runs on `macos-15-intel`, reducing contention for scarce macOS arm64 runners.
+- **Version synchronization (`Cargo.lock`)**: workspace crate versions in `Cargo.lock` were updated to `0.4.2`.
+
+---
+
 ## [0.4.1] - 2026-12-16
 
 ### Fixed
