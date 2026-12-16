@@ -83,13 +83,13 @@ Pre-built PGO + Fat LTO binaries and native OS installers are published on **[Gi
 
 | Platform & Architecture | Available Packages & Installers | Quick Install |
 | :--- | :--- | :--- |
-| **Windows x64** (`x86_64-pc-windows-msvc`) | `.msi` (WiX installer), `.zip`, `.7z`, portable `.exe` | Run the `.msi` (sets `PATH` & Explorer context menu) or run `codecontext.exe --self-install` |
-| **Windows ARM64** (`aarch64-pc-windows-msvc`) | `.zip`, `.7z`, portable `.exe` | Extract archive and run `codecontext.exe --self-install` |
-| **macOS Apple Silicon** (`M1 / M2 / M3 / M4`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Drag `CodeContext.app` from `.dmg` to `/Applications` or install `.pkg` |
-| **macOS Intel & Universal2** (`x86_64` / `universal`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Install `codecontext-universal-apple-darwin.dmg` |
-| **Ubuntu / Debian / Mint / Pop!_OS** (`amd64` & `arm64`) | `.deb`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo dpkg -i codecontext-*-linux-gnu.deb` |
-| **Fedora / RHEL / Rocky / openSUSE** (`x86_64` & `aarch64`) | `.rpm`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo rpm -Uvh codecontext-*-linux-gnu.rpm` |
-| **Arch Linux / Manjaro / SteamOS** (`x86_64` & `aarch64`) | `.pkg.tar.zst`, `.AppImage`, `.tar.gz` | `sudo pacman -U codecontext-*-linux-gnu.pkg.tar.zst` |
+| **Windows x64** (`windows-x64`) | Universal `codecontext-setup-windows.exe`, `.msi` (WiX installer), `.zip`, `.7z`, portable `.exe` | Run `codecontext-setup-windows.exe` (auto-detects architecture) or the `.msi` (sets `PATH` & Explorer context menu) |
+| **Windows ARM64** (`windows-arm64`) | Universal `codecontext-setup-windows.exe`, `.zip`, `.7z`, portable `.exe` | Run `codecontext-setup-windows.exe` (auto-detects architecture) or extract archive and run `codecontext.exe --self-install` |
+| **macOS Apple Silicon** (`M1 / M2 / M3 / M4`) (`macos-arm64`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Drag `CodeContext.app` from `.dmg` to `/Applications` or install `.pkg` |
+| **macOS Intel & Universal2** (`macos-x64` / `macos-universal`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Install `codecontext-macos-universal.dmg` |
+| **Ubuntu / Debian / Mint / Pop!_OS** (`linux-x64` & `linux-arm64`) | `.deb`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo dpkg -i codecontext-linux-*.deb` |
+| **Fedora / RHEL / Rocky / openSUSE** (`linux-x64` & `linux-arm64`) | `.rpm`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo rpm -Uvh codecontext-linux-*.rpm` |
+| **Arch Linux / Manjaro / SteamOS** (`linux-x64` & `linux-arm64`) | `.pkg.tar.zst`, `.AppImage`, `.tar.gz` | `sudo pacman -U codecontext-linux-*.pkg.tar.zst` |
 
 ---
 

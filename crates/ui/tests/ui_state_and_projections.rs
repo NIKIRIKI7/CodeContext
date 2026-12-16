@@ -475,6 +475,51 @@ fn global_hotkey_activation_auto_reads_and_deduplicates_clipboard_on_apply_tab()
     assert_eq!(applier.selected_file_index(), 1);
 }
 
+#[test]
+fn updater_ui_state_tracks_active_progress_and_error_clearing() {
+    use core::system::ports::updater::{
+        UpdateChannel, UpdateProgress, UpdateProgressPhase, UpdateStage,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let global_cfg = temp.path().join("global/config.json");
+    let container = AppContainer::for_testing(global_cfg);
+    let mut settings = SettingsModalState::new(container.clone());
+
+    assert_eq!(settings.update_progress().phase, UpdateProgressPhase::Idle);
+    assert!(!settings.is_update_busy());
+    assert!(settings.update_error().is_none());
+
+    settings.begin_update_operation();
+    assert_eq!(settings.update_progress().phase, UpdateProgressPhase::Checking);
+    assert!(settings.is_update_busy());
+
+    settings.record_update_error("network timeout".to_owned());
+    assert_eq!(settings.update_error(), Some("network timeout"));
+    settings.record_update_error(String::new());
+    assert!(settings.update_error().is_none());
+
+    settings.record_update_error("checksum mismatch".to_owned());
+    settings.clear_update_error();
+    assert!(settings.update_error().is_none());
+
+    settings.select_update_channel(UpdateChannel::Beta).unwrap();
+    assert_eq!(settings.update_channel(), UpdateChannel::Beta);
+    assert_eq!(settings.update_stage(), &UpdateStage::Idle);
+
+    // In-memory updater with no releases reports up-to-date and clears busy state.
+    let checked = settings.check_for_updates().unwrap();
+    assert!(matches!(checked, UpdateStage::UpToDate { .. }));
+    assert_eq!(settings.update_progress().phase, UpdateProgressPhase::Succeeded);
+    assert!(!settings.is_update_busy());
+
+    // Empty simulated release list produces a non-failing progress reset when polling.
+    settings.record_update_error("stale failure".to_owned());
+    assert!(!settings.poll_update_progress());
+    settings.sync_from_container();
+    assert_eq!(settings.update_progress(), &UpdateProgress::new(UpdateProgressPhase::Succeeded));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(300))]
 

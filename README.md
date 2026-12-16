@@ -83,13 +83,13 @@
 
 | Платформа и архитектура | Доступные форматы пакетов и установщиков | Быстрая установка |
 | :--- | :--- | :--- |
-| **Windows x64** (`x86_64-pc-windows-msvc`) | `.msi` (инсталлятор WiX), `.zip`, `.7z`, портативный `.exe` | Запустите `.msi` (автоматически пропишет `PATH` и меню Проводника) или запустите `codecontext.exe --self-install` |
-| **Windows ARM64** (`aarch64-pc-windows-msvc`) | `.zip`, `.7z`, портативный `.exe` | Распакуйте архив и запустите `codecontext.exe --self-install` |
-| **macOS Apple Silicon** (`M1 / M2 / M3 / M4`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Перетащите `CodeContext.app` из `.dmg` в `/Applications` или установите `.pkg` |
-| **macOS Intel & Universal2** (`x86_64` / `universal`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Установите `codecontext-universal-apple-darwin.dmg` |
-| **Ubuntu / Debian / Mint / Pop!_OS** (`amd64` & `arm64`) | `.deb`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo dpkg -i codecontext-*-linux-gnu.deb` |
-| **Fedora / RHEL / Rocky / openSUSE** (`x86_64` & `aarch64`) | `.rpm`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo rpm -Uvh codecontext-*-linux-gnu.rpm` |
-| **Arch Linux / Manjaro / SteamOS** (`x86_64` & `aarch64`) | `.pkg.tar.zst`, `.AppImage`, `.tar.gz` | `sudo pacman -U codecontext-*-linux-gnu.pkg.tar.zst` |
+| **Windows x64** (`windows-x64`) | Универсальный `codecontext-setup-windows.exe`, `.msi` (инсталлятор WiX), `.zip`, `.7z`, портативный `.exe` | Запустите `codecontext-setup-windows.exe` (сам определит архитектуру) или `.msi` (автоматически пропишет `PATH` и меню Проводника) |
+| **Windows ARM64** (`windows-arm64`) | Универсальный `codecontext-setup-windows.exe`, `.zip`, `.7z`, портативный `.exe` | Запустите `codecontext-setup-windows.exe` (сам определит архитектуру) или распакуйте архив и запустите `codecontext.exe --self-install` |
+| **macOS Apple Silicon** (`M1 / M2 / M3 / M4`) (`macos-arm64`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Перетащите `CodeContext.app` из `.dmg` в `/Applications` или установите `.pkg` |
+| **macOS Intel & Universal2** (`macos-x64` / `macos-universal`) | `.dmg`, `.pkg`, `.zip`, `.tar.gz` | Установите `codecontext-macos-universal.dmg` |
+| **Ubuntu / Debian / Mint / Pop!_OS** (`linux-x64` & `linux-arm64`) | `.deb`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo dpkg -i codecontext-linux-*.deb` |
+| **Fedora / RHEL / Rocky / openSUSE** (`linux-x64` & `linux-arm64`) | `.rpm`, `.AppImage`, `.tar.gz`, `.tar.xz`, `.tar.zst` | `sudo rpm -Uvh codecontext-linux-*.rpm` |
+| **Arch Linux / Manjaro / SteamOS** (`linux-x64` & `linux-arm64`) | `.pkg.tar.zst`, `.AppImage`, `.tar.gz` | `sudo pacman -U codecontext-linux-*.pkg.tar.zst` |
 
 > **Проверка целостности:** В каждом релизе приложен файл `SHA256SUMS.txt` и подписанный манифест `releases-index.json`.
 

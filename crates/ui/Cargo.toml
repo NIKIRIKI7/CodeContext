@@ -11,12 +11,9 @@ workspace = true
 core.workspace = true
 di.workspace = true
 gpui.workspace = true
-gpui-component.workspace = true
-fluent-templates.workspace = true
 unic-langid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-anyhow.workspace = true
 
 [dev-dependencies]
 divan.workspace = true
@@ -33,10 +30,7 @@ ignored = [
     "core",
     "di",
     "gpui",
-    "gpui-component",
-    "fluent-templates",
     "unic-langid",
     "serde",
     "serde_json",
-    "anyhow",
 ]

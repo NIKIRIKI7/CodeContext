@@ -13,7 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
 thiserror.workspace = true
-anyhow.workspace = true
 
 [dev-dependencies]
 divan.workspace = true
@@ -28,4 +27,4 @@ name = "config_throughput"
 harness = false
 
 [package.metadata.cargo-machete]
-ignored = ["thiserror", "anyhow", "insta", "assert_fs", "predicates"]
+ignored = ["thiserror", "insta", "assert_fs", "predicates"]

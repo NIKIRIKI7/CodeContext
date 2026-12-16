@@ -38,9 +38,10 @@ jobs:
           - label: Windows x86_64 (.zip, .7z, .msi, .exe)
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            platform: windows-x64
             bin_name: app.exe
             out_bin: codecontext.exe
-            pkg_prefix: codecontext-x86_64-pc-windows-msvc
+            pkg_prefix: codecontext-windows-x64
             deb_arch: ""
             rpm_arch: ""
             arch_pkg_arch: ""
@@ -50,9 +51,10 @@ jobs:
           - label: Windows ARM64 (.zip, .7z, .exe)
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            platform: windows-arm64
             bin_name: app.exe
             out_bin: codecontext.exe
-            pkg_prefix: codecontext-aarch64-pc-windows-msvc
+            pkg_prefix: codecontext-windows-arm64
             deb_arch: ""
             rpm_arch: ""
             arch_pkg_arch: ""
@@ -62,9 +64,10 @@ jobs:
           - label: Linux x86_64 (.tar.gz, .tar.xz, .tar.zst, .zip, .deb, .rpm, .pkg.tar.zst, .AppImage)
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            platform: linux-x64
             bin_name: app
             out_bin: codecontext
-            pkg_prefix: codecontext-x86_64-unknown-linux-gnu
+            pkg_prefix: codecontext-linux-x64
             deb_arch: amd64
             rpm_arch: x86_64
             arch_pkg_arch: x86_64
@@ -74,9 +77,10 @@ jobs:
           - label: Linux ARM64 (.tar.gz, .tar.xz, .tar.zst, .zip, .deb, .rpm, .pkg.tar.zst, .AppImage)
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
             bin_name: app
             out_bin: codecontext
-            pkg_prefix: codecontext-aarch64-unknown-linux-gnu
+            pkg_prefix: codecontext-linux-arm64
             deb_arch: arm64
             rpm_arch: aarch64
             arch_pkg_arch: aarch64
@@ -86,9 +90,10 @@ jobs:
           - label: macOS Apple Silicon (.tar.gz, .zip, .dmg, .pkg)
             os: macos-latest
             target: aarch64-apple-darwin
+            platform: macos-arm64
             bin_name: app
             out_bin: codecontext
-            pkg_prefix: codecontext-aarch64-apple-darwin
+            pkg_prefix: codecontext-macos-arm64
             deb_arch: ""
             rpm_arch: ""
             arch_pkg_arch: ""
@@ -98,9 +103,10 @@ jobs:
           - label: macOS Intel x86_64 (.tar.gz, .zip, .dmg, .pkg)
             os: macos-latest
             target: x86_64-apple-darwin
+            platform: macos-x64
             bin_name: app
             out_bin: codecontext
-            pkg_prefix: codecontext-x86_64-apple-darwin
+            pkg_prefix: codecontext-macos-x64
             deb_arch: ""
             rpm_arch: ""
             arch_pkg_arch: ""
@@ -203,13 +209,12 @@ jobs:
           cp LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION dist/
 
           cp "dist/${{ matrix.out_bin }}" "out/${{ matrix.pkg_prefix }}.exe"
-          cp "dist/${{ matrix.out_bin }}" "out/codecontext-setup-${{ matrix.target }}.exe"
           (cd dist && 7z a -tzip "../out/${{ matrix.pkg_prefix }}.zip" "${{ matrix.out_bin }}" LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION)
           (cd dist && 7z a -t7z "../out/${{ matrix.pkg_prefix }}.7z" "${{ matrix.out_bin }}" LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION)
           mkdir -p dist_lite
           cp "dist/${{ matrix.out_bin }}" "dist_lite/${{ matrix.out_bin }}"
           printf '{\n  "schema_version": 2,\n  "edition": "lite"\n}\n' > dist_lite/config.json
-          (cd dist_lite && 7z a -tzip "../out/codecontext-lite-${{ matrix.target }}.zip" "${{ matrix.out_bin }}" config.json)
+          (cd dist_lite && 7z a -tzip "../out/codecontext-lite-${{ matrix.platform }}.zip" "${{ matrix.out_bin }}" config.json)
 
           if [ "${{ matrix.enable_msi }}" = "true" ] && [ -n "${WIX:-}" ]; then
             cat > installer.wxs <<EOF
@@ -289,8 +294,6 @@ jobs:
           chmod 0755 "dist/${{ matrix.out_bin }}"
           cp LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION dist/
 
-          cp "dist/${{ matrix.out_bin }}" "out/codecontext-setup-${{ matrix.target }}"
-          chmod 0755 "out/codecontext-setup-${{ matrix.target }}"
           tar -C dist -czf "out/${{ matrix.pkg_prefix }}.tar.gz" "${{ matrix.out_bin }}" LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION
           tar -C dist -cJf "out/${{ matrix.pkg_prefix }}.tar.xz" "${{ matrix.out_bin }}" LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION
           tar -C dist --zstd -cf "out/${{ matrix.pkg_prefix }}.tar.zst" "${{ matrix.out_bin }}" LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION
@@ -298,7 +301,7 @@ jobs:
           mkdir -p dist_lite
           cp "dist/${{ matrix.out_bin }}" "dist_lite/${{ matrix.out_bin }}"
           printf '{\n  "schema_version": 2,\n  "edition": "lite"\n}\n' > dist_lite/config.json
-          tar -C dist_lite -czf "out/codecontext-lite-${{ matrix.target }}.tar.gz" "${{ matrix.out_bin }}" config.json
+          tar -C dist_lite -czf "out/codecontext-lite-${{ matrix.platform }}.tar.gz" "${{ matrix.out_bin }}" config.json
 
           DEB_DIR="deb_root"
           mkdir -p "${DEB_DIR}/DEBIAN" "${DEB_DIR}/usr/bin" "${DEB_DIR}/usr/share/applications"
@@ -385,14 +388,12 @@ jobs:
           chmod 0755 "dist/${{ matrix.out_bin }}"
           cp LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION dist/
 
-          cp "dist/${{ matrix.out_bin }}" "out/codecontext-setup-${{ matrix.target }}"
-          chmod 0755 "out/codecontext-setup-${{ matrix.target }}"
           tar -C dist -czf "out/${{ matrix.pkg_prefix }}.tar.gz" "${{ matrix.out_bin }}" LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION
           (cd dist && zip -q "../out/${{ matrix.pkg_prefix }}.zip" "${{ matrix.out_bin }}" LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION)
           mkdir -p dist_lite
           cp "dist/${{ matrix.out_bin }}" "dist_lite/${{ matrix.out_bin }}"
           printf '{\n  "schema_version": 2,\n  "edition": "lite"\n}\n' > dist_lite/config.json
-          tar -C dist_lite -czf "out/codecontext-lite-${{ matrix.target }}.tar.gz" "${{ matrix.out_bin }}" config.json
+          tar -C dist_lite -czf "out/codecontext-lite-${{ matrix.platform }}.tar.gz" "${{ matrix.out_bin }}" config.json
 
           APP_DIR="dmg_stage/CodeContext.app/Contents"
           mkdir -p "${APP_DIR}/MacOS" "${APP_DIR}/Resources"
@@ -451,15 +452,15 @@ jobs:
           VER="$(tr -d '[:space:]' < VERSION)"
           PKG_VER="$(echo "${VER}" | cut -d '-' -f 1)"
           mkdir -p arm64 x86_64 universal_dist out
-          tar -xzf mac_inputs/release-aarch64-apple-darwin/codecontext-aarch64-apple-darwin.tar.gz -C arm64
-          tar -xzf mac_inputs/release-x86_64-apple-darwin/codecontext-x86_64-apple-darwin.tar.gz -C x86_64
+          tar -xzf mac_inputs/release-aarch64-apple-darwin/codecontext-macos-arm64.tar.gz -C arm64
+          tar -xzf mac_inputs/release-x86_64-apple-darwin/codecontext-macos-x64.tar.gz -C x86_64
 
           lipo -create arm64/codecontext x86_64/codecontext -output universal_dist/codecontext
           chmod 0755 universal_dist/codecontext
           cp LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION universal_dist/
 
-          tar -C universal_dist -czf out/codecontext-universal-apple-darwin.tar.gz codecontext LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION
-          (cd universal_dist && zip -q ../out/codecontext-universal-apple-darwin.zip codecontext LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION)
+          tar -C universal_dist -czf out/codecontext-macos-universal.tar.gz codecontext LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION
+          (cd universal_dist && zip -q ../out/codecontext-macos-universal.zip codecontext LICENSE-MIT LICENSE-APACHE CHANGELOG.md VERSION)
 
           APP_DIR="univ_stage/CodeContext.app/Contents"
           mkdir -p "${APP_DIR}/MacOS" "${APP_DIR}/Resources"
@@ -482,9 +483,9 @@ jobs:
           ' "${VER}" "${PKG_VER}" "${APP_DIR}/Info.plist"
           ln -s /Applications univ_stage/Applications
           for _ in 1 2 3; do
-            hdiutil create -volname "CodeContext Universal" -srcfolder univ_stage -ov -format UDZO out/codecontext-universal-apple-darwin.dmg && break || sleep 2
+            hdiutil create -volname "CodeContext Universal" -srcfolder univ_stage -ov -format UDZO out/codecontext-macos-universal.dmg && break || sleep 2
           done
-          pkgbuild --root univ_stage/CodeContext.app --install-location /Applications/CodeContext.app --identifier io.github.nikiriki7.codecontext --version "${PKG_VER}" out/codecontext-universal-apple-darwin.pkg
+          pkgbuild --root univ_stage/CodeContext.app --install-location /Applications/CodeContext.app --identifier io.github.nikiriki7.codecontext --version "${PKG_VER}" out/codecontext-macos-universal.pkg
 
           cd out
           for f in *; do
@@ -498,9 +499,42 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  build-windows-setup:
+    name: Release (Universal Windows Setup .exe)
+    needs: build-release-artifacts
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain (pinned in rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # latest stable (matches rust-toolchain.toml channel = "stable")
+
+      - name: Build universal Windows setup executable
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path tools/windows-setup/Cargo.toml --target-dir target
+          mkdir -p out
+          cp target/release/codecontext-setup-windows.exe out/codecontext-setup-windows.exe
+
+      - name: Generate checksum for universal Windows setup
+        shell: bash
+        run: |
+          cd out
+          for f in *; do
+            sha256sum "$f" > "$f.sha256"
+          done
+
+      - name: Upload universal Windows setup asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows-setup
+          path: out/*
+          if-no-files-found: error
+
   publish-github-release:
     name: Publish GitHub Release & Signed Manifest
-    needs: [build-release-artifacts, build-macos-universal]
+    needs: [build-release-artifacts, build-macos-universal, build-windows-setup]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -572,12 +606,12 @@ jobs:
           channel = "alpha" if "alpha" in ver else ("beta" if "beta" in ver else "stable")
 
           targets = [
-              ("x86_64-pc-windows-msvc", "codecontext-x86_64-pc-windows-msvc.zip"),
-              ("aarch64-pc-windows-msvc", "codecontext-aarch64-pc-windows-msvc.zip"),
-              ("x86_64-unknown-linux-gnu", "codecontext-x86_64-unknown-linux-gnu.tar.gz"),
-              ("aarch64-unknown-linux-gnu", "codecontext-aarch64-unknown-linux-gnu.tar.gz"),
-              ("aarch64-apple-darwin", "codecontext-aarch64-apple-darwin.tar.gz"),
-              ("x86_64-apple-darwin", "codecontext-x86_64-apple-darwin.tar.gz"),
+              ("windows-x64", "codecontext-windows-x64.zip"),
+              ("windows-arm64", "codecontext-windows-arm64.zip"),
+              ("linux-x64", "codecontext-linux-x64.tar.gz"),
+              ("linux-arm64", "codecontext-linux-arm64.tar.gz"),
+              ("macos-arm64", "codecontext-macos-arm64.tar.gz"),
+              ("macos-x64", "codecontext-macos-x64.tar.gz"),
           ]
 
           artifacts_list = []

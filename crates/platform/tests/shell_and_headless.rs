@@ -28,16 +28,17 @@ use core::system::ports::shell::{ShellIntegrationPort, ShellMenuConfig, ShellReg
 use core::system::ports::updater::InstallRequestOptions;
 use core::system::ports::updater::{
     EMBEDDED_RELEASE_PUBLIC_KEY_HEX, GitHostKind, PreReleaseTag, ReleaseArtifact, ReleaseManifest,
-    ReleaseProviderSpec, SelfInstallStatus, SemanticVersion, UpdateChannel, UpdateStage,
-    UpdaterPort as _,
+    ReleaseProviderSpec, SelfInstallStatus, SemanticVersion, UpdateChannel, UpdateProgress,
+    UpdateProgressPhase, UpdateStage, UpdaterPort as _, release_platform_slug_for_triple,
 };
 use platform::{
     InMemoryClipboard, IpcEndpointConfig, LinuxShellImp, MacOsShellImp, SystemGlobalHotkey,
     SystemPluginHost, SystemSingleInstanceIpc, SystemUpdater, WindowsShellImp,
     build_linux_xdg_manifest, build_macos_workflow_manifest, build_windows_registry_manifest,
     compute_sha256_hex, current_target_triple, decode_ipc_frame, encode_ipc_frame,
-    extract_rust_public_signatures, probe_system_environment, resolve_headless_target_path,
-    sanitize_executable_path, sanitize_explorer_path_arg, sign_release_payload,
+    extract_rust_public_signatures, probe_system_environment, release_platform_slug,
+    resolve_headless_target_path, sanitize_executable_path, sanitize_explorer_path_arg,
+    sign_release_payload,
 };
 use proptest::prelude::*;
 use scanner::IgnoreFileScanner;
@@ -380,10 +381,14 @@ fn test_10_updater_channels_signature_sha256_and_self_install_lifecycle() {
         st_beta,
         UpdateStage::UpdateAvailable { version: v_beta, channel: UpdateChannel::Beta }
     );
+    assert_eq!(updater.progress(), UpdateProgress::default());
 
     let applied = updater.apply_staged_update().unwrap();
     assert_eq!(applied, UpdateStage::ReadyToRestart { version: v_beta });
     assert_eq!(updater.current_version(), v_beta);
+    let applied_progress = updater.progress();
+    assert_eq!(applied_progress.phase, UpdateProgressPhase::Succeeded);
+    assert_eq!(applied_progress.percent(), Some(100));
 
     let temp = TempDir::new().unwrap();
     let portable_exe = temp.path().join("Downloads/codecontext.exe");
@@ -400,6 +405,7 @@ fn test_10_updater_channels_signature_sha256_and_self_install_lifecycle() {
         SelfInstallStatus::InstalledCanonical { install_path: canonical_exe.clone() }
     );
     assert!(canonical_exe.exists());
+    assert_eq!(updater.progress().phase, UpdateProgressPhase::Succeeded);
 
     let bad_ver = SemanticVersion::with_pre(0, 3, 0, PreReleaseTag::Alpha(1));
     let tampered_manifest = ReleaseManifest {
@@ -416,10 +422,13 @@ fn test_10_updater_channels_signature_sha256_and_self_install_lifecycle() {
     };
     updater.set_simulated_staged_payload(tampered_manifest, b"tampered".to_vec());
     assert!(updater.apply_staged_update().is_err());
+    assert_eq!(updater.progress().phase, UpdateProgressPhase::Failed);
+    assert!(matches!(updater.stage(), UpdateStage::Failed { .. }));
 
     let probe = probe_system_environment();
     assert_ne!(probe.os_name, "");
     assert!(probe.logical_cores >= 1);
+    assert_eq!(probe.recommended_target, release_platform_slug());
 
     let install_dir = temp.path().join("ModularInstall");
     let receipt = updater
@@ -446,6 +455,111 @@ fn test_10_updater_channels_signature_sha256_and_self_install_lifecycle() {
     );
     assert!(skeleton.contains("pub fn compute(a: u32) -> u32 { /* ... */ }"));
     assert!(!skeleton.contains("let y = a + 1;"));
+}
+
+#[test]
+fn test_10b_release_platform_slugs_and_progress_percentages_are_stable() {
+    let expected = [
+        ("x86_64-pc-windows-msvc", "windows-x64"),
+        ("aarch64-pc-windows-msvc", "windows-arm64"),
+        ("x86_64-unknown-linux-gnu", "linux-x64"),
+        ("aarch64-unknown-linux-gnu", "linux-arm64"),
+        ("x86_64-apple-darwin", "macos-x64"),
+        ("aarch64-apple-darwin", "macos-arm64"),
+    ];
+    for (triple, slug) in expected {
+        assert_eq!(release_platform_slug_for_triple(triple), Some(slug));
+    }
+    assert_eq!(release_platform_slug_for_triple("x86_64-unknown-freebsd"), None);
+    assert_eq!(
+        release_platform_slug(),
+        release_platform_slug_for_triple(current_target_triple())
+            .unwrap_or(current_target_triple())
+    );
+
+    let idle = UpdateProgress::default();
+    assert!(!idle.is_active());
+    assert_eq!(idle.percent(), None);
+
+    let active = UpdateProgress::new(UpdateProgressPhase::Downloading);
+    assert!(active.is_active());
+    assert_eq!(active.percent(), None);
+
+    let half = UpdateProgress {
+        phase: UpdateProgressPhase::Downloading,
+        bytes_downloaded: 512,
+        bytes_total: Some(1_024),
+    };
+    assert_eq!(half.percent(), Some(50));
+
+    let clamped = UpdateProgress {
+        phase: UpdateProgressPhase::Downloading,
+        bytes_downloaded: 2_048,
+        bytes_total: Some(1_024),
+    };
+    assert_eq!(clamped.percent(), Some(100));
+
+    let zero_total = UpdateProgress {
+        phase: UpdateProgressPhase::Verifying,
+        bytes_downloaded: 0,
+        bytes_total: Some(0),
+    };
+    assert_eq!(zero_total.percent(), Some(100));
+
+    for phase in [
+        UpdateProgressPhase::Checking,
+        UpdateProgressPhase::Downloading,
+        UpdateProgressPhase::Verifying,
+        UpdateProgressPhase::Installing,
+        UpdateProgressPhase::Restarting,
+    ] {
+        assert!(phase.is_active());
+    }
+    for phase in
+        [UpdateProgressPhase::Idle, UpdateProgressPhase::Succeeded, UpdateProgressPhase::Failed]
+    {
+        assert!(!phase.is_active());
+    }
+}
+
+#[test]
+fn test_10c_updater_manifest_uses_clean_slug_and_progress_reports_failure() {
+    let updater = SystemUpdater::new_in_memory();
+    let version = SemanticVersion::new(0, 4, 0);
+    let payload = b"codecontext-binary-0.4.0";
+    let sha = compute_sha256_hex(payload);
+    let clean_target = release_platform_slug().to_owned();
+    let sig = sign_release_payload(&version, &clean_target, &sha, EMBEDDED_RELEASE_PUBLIC_KEY_HEX);
+    let manifest = ReleaseManifest {
+        version,
+        channel: UpdateChannel::Stable,
+        published_at: "2026-12-16".to_owned(),
+        changelog: "clean slug release".to_owned(),
+        artifacts: vec![ReleaseArtifact {
+            target: clean_target,
+            url: format!(
+                "https://github.com/NIKIRIKI7/CodeContext/releases/download/v{version}/codecontext-{}.zip",
+                release_platform_slug()
+            ),
+            sha256: sha.clone(),
+            signature: sig,
+        }],
+    };
+    updater.set_simulated_staged_payload(manifest.clone(), payload.to_vec());
+    let stage = updater.apply_staged_update().unwrap();
+    assert_eq!(stage, UpdateStage::ReadyToRestart { version });
+    assert_eq!(updater.progress().phase, UpdateProgressPhase::Succeeded);
+
+    let mut broken = manifest;
+    broken.artifacts[0].sha256 = compute_sha256_hex(b"different payload");
+    updater.set_simulated_staged_payload(broken, payload.to_vec());
+    let err = updater.apply_staged_update().unwrap_err();
+    assert!(matches!(
+        err,
+        core::system::ports::updater::UpdaterPortError::SignatureVerificationFailed(_)
+    ));
+    assert_eq!(updater.progress().phase, UpdateProgressPhase::Failed);
+    assert!(matches!(updater.stage(), UpdateStage::Failed { .. }));
 }
 
 proptest! {

@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use core::system::ports::updater::{
     CpuArchKind, EMBEDDED_RELEASE_PUBLIC_KEY_HEX, InstallReceiptManifest, InstallRequestOptions,
     ReleaseArtifact, ReleaseManifest, ReleaseProviderSpec, SelfInstallStatus, SemanticVersion,
-    SimdAccelerationLevel, SystemProbeReport, UpdateChannel, UpdateStage, UpdaterPort,
-    UpdaterPortError, select_best_release,
+    SimdAccelerationLevel, SystemProbeReport, UpdateChannel, UpdateProgress, UpdateProgressPhase,
+    UpdateStage, UpdaterPort, UpdaterPortError, release_platform_slug_for_triple,
+    select_best_release,
 };
 
 const SHA256_K: [u32; 64] = [
@@ -243,6 +244,13 @@ pub fn current_target_triple() -> &'static str {
     }
 }
 
+pub fn release_platform_slug() -> &'static str {
+    match release_platform_slug_for_triple(current_target_triple()) {
+        Some(slug) => slug,
+        None => current_target_triple(),
+    }
+}
+
 pub fn probe_system_environment() -> SystemProbeReport {
     let os_name = std::env::consts::OS.to_owned();
     let distro_or_edition = detect_os_distro_or_edition();
@@ -263,7 +271,7 @@ pub fn probe_system_environment() -> SystemProbeReport {
     let logical_cores = std::thread::available_parallelism().map_or(1, usize::from);
     let display_server = detect_display_server();
     let file_manager = detect_system_file_manager();
-    let recommended_target = current_target_triple().to_owned();
+    let recommended_target = release_platform_slug().to_owned();
     let default_install_dir = canonical_install_binary_path()
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -497,6 +505,7 @@ struct UpdaterInnerState {
     current_exe: PathBuf,
     install_target_exe: PathBuf,
     stage: UpdateStage,
+    progress: UpdateProgress,
     simulated_releases: Vec<ReleaseManifest>,
     cached_remote_releases: Option<Vec<ReleaseManifest>>,
     staged_update: Option<(ReleaseManifest, Vec<u8>)>,
@@ -556,6 +565,7 @@ impl SystemUpdater {
                 current_exe,
                 install_target_exe,
                 stage: UpdateStage::Idle,
+                progress: UpdateProgress::default(),
                 simulated_releases: Vec::new(),
                 cached_remote_releases: None,
                 staged_update: None,
@@ -575,7 +585,27 @@ impl SystemUpdater {
                 version: manifest.version,
                 channel: manifest.channel,
             };
+            guard.progress = UpdateProgress::default();
             guard.staged_update = Some((manifest, payload));
+        }
+    }
+
+    fn set_progress(&self, progress: UpdateProgress) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.progress = progress;
+        }
+    }
+
+    fn fail_update(&self, err: &UpdaterPortError) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stage = UpdateStage::Failed { reason: err.to_string() };
+            guard.progress = UpdateProgress::new(UpdateProgressPhase::Failed);
+        }
+    }
+
+    fn set_progress_phase(&self, phase: UpdateProgressPhase) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.progress.phase = phase;
         }
     }
 
@@ -587,17 +617,22 @@ impl SystemUpdater {
     }
 
     pub fn restart_into_updated_binary(&self) -> Result<(), UpdaterPortError> {
+        self.set_progress_phase(UpdateProgressPhase::Restarting);
         let current_exe = self
             .state
             .lock()
             .map_err(|e| UpdaterPortError::Storage(e.to_string()))?
             .current_exe
             .clone();
-        if self.mode == UpdaterBackendMode::NativeOs && current_exe.exists() {
-            Command::new(&current_exe)
-                .spawn()
-                .map_err(|e| UpdaterPortError::Storage(e.to_string()))?;
+        if self.mode == UpdaterBackendMode::NativeOs
+            && current_exe.exists()
+            && let Err(err) = Command::new(&current_exe).spawn()
+        {
+            let err = UpdaterPortError::Storage(err.to_string());
+            self.fail_update(&err);
+            return Err(err);
         }
+        self.set_progress_phase(UpdateProgressPhase::Succeeded);
         Ok(())
     }
 }
@@ -627,6 +662,10 @@ impl UpdaterPort for SystemUpdater {
         self.state.lock().map_or_default(|g| g.stage.clone())
     }
 
+    fn progress(&self) -> UpdateProgress {
+        self.state.lock().map_or_default(|g| g.progress.clone())
+    }
+
     fn switch_channel_cached(&self, channel: UpdateChannel) -> UpdateStage {
         let Ok(mut guard) = self.state.lock() else {
             return UpdateStage::Idle;
@@ -639,10 +678,13 @@ impl UpdaterPort for SystemUpdater {
         let Some(releases) = cached_opt else {
             guard.staged_update = None;
             guard.stage = UpdateStage::Idle;
+            guard.progress = UpdateProgress::default();
             return UpdateStage::Idle;
         };
 
-        apply_selected_release_to_state(self.mode, &mut guard, &releases, channel)
+        let next = apply_selected_release_to_state(self.mode, &mut guard, &releases, channel);
+        guard.progress = UpdateProgress::default();
+        next
     }
 
     fn check_for_updates(
@@ -650,6 +692,7 @@ impl UpdaterPort for SystemUpdater {
         channel: UpdateChannel,
         repo_url: &str,
     ) -> Result<UpdateStage, UpdaterPortError> {
+        self.set_progress(UpdateProgress::new(UpdateProgressPhase::Checking));
         let provider = ReleaseProviderSpec::from_repo_url(repo_url);
         let releases = if self.mode == UpdaterBackendMode::InMemory {
             self.state
@@ -661,9 +704,7 @@ impl UpdaterPort for SystemUpdater {
             match fetch_remote_releases(&provider) {
                 Ok(list) => list,
                 Err(err) => {
-                    if let Ok(mut guard) = self.state.lock() {
-                        guard.stage = UpdateStage::Failed { reason: err.to_string() };
-                    }
+                    self.fail_update(&err);
                     return Err(err);
                 }
             }
@@ -674,7 +715,12 @@ impl UpdaterPort for SystemUpdater {
             guard.cached_remote_releases = Some(releases.clone());
         }
 
-        Ok(apply_selected_release_to_state(self.mode, &mut guard, &releases, channel))
+        let next = apply_selected_release_to_state(self.mode, &mut guard, &releases, channel);
+        guard.progress = match next {
+            UpdateStage::UpdateAvailable { .. } => UpdateProgress::default(),
+            _ => UpdateProgress::new(UpdateProgressPhase::Succeeded),
+        };
+        Ok(next)
     }
 
     fn apply_staged_update(&self) -> Result<UpdateStage, UpdaterPortError> {
@@ -688,16 +734,17 @@ impl UpdaterPort for SystemUpdater {
 
         let target = current_target_triple();
         if self.mode == UpdaterBackendMode::NativeOs && payload.is_empty() {
-            match download_native_release_binary(&manifest.version, target) {
+            self.set_progress(UpdateProgress::new(UpdateProgressPhase::Downloading));
+            match download_native_release_binary(&manifest.version, target, self) {
                 Ok(downloaded) => payload = downloaded,
                 Err(err) => {
-                    if let Ok(mut guard) = self.state.lock() {
-                        guard.stage = UpdateStage::Failed { reason: err.to_string() };
-                    }
+                    self.fail_update(&err);
                     return Err(err);
                 }
             }
-        } else if let Some(artifact) = manifest.find_artifact_for_target(target)
+        } else if let Some(artifact) = manifest
+            .find_artifact_for_target(release_platform_slug())
+            .or_else(|| manifest.find_artifact_for_target(target))
             && let Err(err) = verify_payload_integrity(
                 &payload,
                 artifact,
@@ -705,11 +752,16 @@ impl UpdaterPort for SystemUpdater {
                 EMBEDDED_RELEASE_PUBLIC_KEY_HEX,
             )
         {
-            if let Ok(mut guard) = self.state.lock() {
-                guard.stage = UpdateStage::Failed { reason: err.to_string() };
-            }
+            self.fail_update(&err);
             return Err(err);
         }
+
+        let payload_len = payload.len() as u64;
+        self.set_progress(UpdateProgress {
+            phase: UpdateProgressPhase::Verifying,
+            bytes_downloaded: payload_len,
+            bytes_total: Some(payload_len),
+        });
 
         if self.mode == UpdaterBackendMode::NativeOs {
             if !is_valid_native_executable_bytes(&payload) {
@@ -717,15 +769,16 @@ impl UpdaterPort for SystemUpdater {
                     "Скачанный бинарный файл не прошёл проверку заголовка исполняемого файла ОС"
                         .to_owned(),
                 );
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.stage = UpdateStage::Failed { reason: err.to_string() };
-                }
+                self.fail_update(&err);
                 return Err(err);
             }
+            self.set_progress(UpdateProgress {
+                phase: UpdateProgressPhase::Installing,
+                bytes_downloaded: payload_len,
+                bytes_total: Some(payload_len),
+            });
             if let Err(err) = atomic_swap_executable(&current_exe, &payload) {
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.stage = UpdateStage::Failed { reason: err.to_string() };
-                }
+                self.fail_update(&err);
                 return Err(err);
             }
             if install_target_exe != current_exe && install_target_exe.exists() {
@@ -737,20 +790,38 @@ impl UpdaterPort for SystemUpdater {
         let stage = UpdateStage::ReadyToRestart { version: manifest.version };
         guard.current_version = manifest.version;
         guard.stage = stage.clone();
+        guard.progress = UpdateProgress {
+            phase: UpdateProgressPhase::Succeeded,
+            bytes_downloaded: payload_len,
+            bytes_total: Some(payload_len),
+        };
         Ok(stage)
     }
 
     fn perform_self_install(&self) -> Result<SelfInstallStatus, UpdaterPortError> {
+        self.set_progress(UpdateProgress::new(UpdateProgressPhase::Installing));
         let mut guard = self.state.lock().map_err(|e| UpdaterPortError::Storage(e.to_string()))?;
         let target_exe = guard.install_target_exe.clone();
         if guard.current_exe != target_exe {
             if guard.current_exe.exists() {
-                let bytes = fs::read(&guard.current_exe)
-                    .map_err(|e| UpdaterPortError::Storage(e.to_string()))?;
-                atomic_swap_executable(&target_exe, &bytes)?;
+                let bytes = match fs::read(&guard.current_exe) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let err = UpdaterPortError::Storage(e.to_string());
+                        drop(guard);
+                        self.fail_update(&err);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = atomic_swap_executable(&target_exe, &bytes) {
+                    drop(guard);
+                    self.fail_update(&err);
+                    return Err(err);
+                }
             }
             guard.current_exe.clone_from(&target_exe);
         }
+        guard.progress = UpdateProgress::new(UpdateProgressPhase::Succeeded);
         Ok(SelfInstallStatus::InstalledCanonical { install_path: target_exe })
     }
 
@@ -918,7 +989,11 @@ fn curl_fetch_text(url: &str, max_time_secs: u32) -> Result<String, UpdaterPortE
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn curl_download_file(url: &str, dest: &Path) -> Result<(), UpdaterPortError> {
+fn curl_download_file(
+    url: &str,
+    dest: &Path,
+    on_progress: &impl Fn(u64, Option<u64>),
+) -> Result<(), UpdaterPortError> {
     let dest_str = dest.to_string_lossy();
     let mut cmd = Command::new("curl");
     cmd.args([
@@ -934,17 +1009,44 @@ fn curl_download_file(url: &str, dest: &Path) -> Result<(), UpdaterPortError> {
         url,
     ]);
     configure_hidden_command(&mut cmd);
-    let status = cmd.status().map_err(|e| UpdaterPortError::Network(e.to_string()))?;
-    if !status.success() || !dest.exists() {
-        return Err(UpdaterPortError::Network(format!("Не удалось скачать `{url}`")));
+    let mut child = cmd.spawn().map_err(|e| UpdaterPortError::Network(e.to_string()))?;
+    let pid = child.id();
+    let mut observed = 0_u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() || !dest.exists() {
+                    return Err(UpdaterPortError::Network(format!("Не удалось скачать `{url}`")));
+                }
+                if let Ok(meta) = fs::metadata(dest) {
+                    on_progress(meta.len(), Some(meta.len()));
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                let current = fs::metadata(dest).map_or(0, |m| m.len());
+                if current != observed {
+                    observed = current;
+                    on_progress(current, None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(UpdaterPortError::Network(format!(
+                    "Ошибка ожидания curl (pid {pid}): {e}"
+                )));
+            }
+        }
     }
-    Ok(())
 }
 
 fn download_native_release_binary(
     version: &SemanticVersion,
     target: &str,
+    updater: &SystemUpdater,
 ) -> Result<Vec<u8>, UpdaterPortError> {
+    let slug = release_platform_slug_for_triple(target).unwrap_or(target);
     let spec = ReleaseProviderSpec::default();
     let base_url =
         format!("https://github.com/{}/{}/releases/download/v{version}", spec.owner, spec.repo);
@@ -953,7 +1055,7 @@ fn download_native_release_binary(
     let _ = fs::remove_dir_all(&stage_dir);
     fs::create_dir_all(&stage_dir).map_err(|e| UpdaterPortError::Storage(e.to_string()))?;
 
-    let result = download_and_extract_for_target(&base_url, target, &stage_dir);
+    let result = download_and_extract_for_target(&base_url, target, slug, &stage_dir, updater);
     let _ = fs::remove_dir_all(&stage_dir);
     let bytes = result?;
     if !is_valid_native_executable_bytes(&bytes) {
@@ -967,24 +1069,36 @@ fn download_native_release_binary(
 fn download_and_extract_for_target(
     base_url: &str,
     target: &str,
+    slug: &str,
     stage_dir: &Path,
+    updater: &SystemUpdater,
 ) -> Result<Vec<u8>, UpdaterPortError> {
+    let _ = target;
     let sha_sums_opt = curl_fetch_text(&format!("{base_url}/SHA256SUMS.txt"), 8).ok();
+    let report = |downloaded: u64, total: Option<u64>| {
+        updater.set_progress(UpdateProgress {
+            phase: UpdateProgressPhase::Downloading,
+            bytes_downloaded: downloaded,
+            bytes_total: total,
+        });
+    };
 
     if cfg!(target_os = "windows") {
-        let exe_name = format!("codecontext-{target}.exe");
+        let exe_name = format!("codecontext-{slug}.exe");
         let exe_path = stage_dir.join(&exe_name);
-        if curl_download_file(&format!("{base_url}/{exe_name}"), &exe_path).is_ok()
+        if curl_download_file(&format!("{base_url}/{exe_name}"), &exe_path, &report).is_ok()
             && let Ok(bytes) = fs::read(&exe_path)
         {
+            report(bytes.len() as u64, Some(bytes.len() as u64));
             verify_optional_sha256_sums(&bytes, &exe_name, sha_sums_opt.as_deref())?;
             return Ok(bytes);
         }
 
-        let zip_name = format!("codecontext-{target}.zip");
+        let zip_name = format!("codecontext-{slug}.zip");
         let zip_path = stage_dir.join(&zip_name);
-        curl_download_file(&format!("{base_url}/{zip_name}"), &zip_path)?;
+        curl_download_file(&format!("{base_url}/{zip_name}"), &zip_path, &report)?;
         if let Ok(zip_bytes) = fs::read(&zip_path) {
+            report(zip_bytes.len() as u64, Some(zip_bytes.len() as u64));
             verify_optional_sha256_sums(&zip_bytes, &zip_name, sha_sums_opt.as_deref())?;
         }
         extract_archive_with_system_tar(&zip_path, stage_dir)?;
@@ -992,10 +1106,11 @@ fn download_and_extract_for_target(
             .map_err(|e| UpdaterPortError::Storage(e.to_string()));
     }
 
-    let tar_name = format!("codecontext-{target}.tar.gz");
+    let tar_name = format!("codecontext-{slug}.tar.gz");
     let tar_path = stage_dir.join(&tar_name);
-    if curl_download_file(&format!("{base_url}/{tar_name}"), &tar_path).is_ok() {
+    if curl_download_file(&format!("{base_url}/{tar_name}"), &tar_path, &report).is_ok() {
         if let Ok(tar_bytes) = fs::read(&tar_path) {
+            report(tar_bytes.len() as u64, Some(tar_bytes.len() as u64));
             verify_optional_sha256_sums(&tar_bytes, &tar_name, sha_sums_opt.as_deref())?;
         }
         extract_archive_with_system_tar(&tar_path, stage_dir)?;
@@ -1003,10 +1118,11 @@ fn download_and_extract_for_target(
             .map_err(|e| UpdaterPortError::Storage(e.to_string()));
     }
 
-    let appimage_name = format!("codecontext-{target}.AppImage");
+    let appimage_name = format!("codecontext-{slug}.AppImage");
     let appimage_path = stage_dir.join(&appimage_name);
-    curl_download_file(&format!("{base_url}/{appimage_name}"), &appimage_path)?;
+    curl_download_file(&format!("{base_url}/{appimage_name}"), &appimage_path, &report)?;
     let bytes = fs::read(&appimage_path).map_err(|e| UpdaterPortError::Storage(e.to_string()))?;
+    report(bytes.len() as u64, Some(bytes.len() as u64));
     verify_optional_sha256_sums(&bytes, &appimage_name, sha_sums_opt.as_deref())?;
     Ok(bytes)
 }

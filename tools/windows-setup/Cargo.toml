@@ -1,0 +1,37 @@
+[package]
+name = "codecontext-setup-windows"
+version = "0.4.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Universal Windows setup executable for CodeContext (detects architecture and downloads the matching release)"
+
+[[bin]]
+name = "codecontext-setup-windows"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "warn"
+dbg_macro = "warn"
+wildcard_imports = "deny"
+format_push_string = "deny"
+implicit_clone = "warn"
+manual_let_else = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false

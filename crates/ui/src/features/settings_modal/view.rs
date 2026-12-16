@@ -2,11 +2,13 @@ use core::preset::models::resolution::KeymapAction;
 use core::system::ports::hotkey::HotkeyRegistrationStatus;
 use core::system::ports::shell::ShellRegistrationStatus;
 use core::system::ports::updater::{
-    SelfInstallStatus, SemanticVersion, UpdateChannel, UpdateStage,
+    SelfInstallStatus, SemanticVersion, UpdateChannel, UpdateProgress, UpdateProgressPhase,
+    UpdateStage,
 };
 use gpui::{
-    App, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px,
 };
 
 use crate::features::settings_modal::state::{SettingsCategory, SettingsModalState};
@@ -130,6 +132,54 @@ impl SettingsModalView {
             .child(render_labeled_setting_row(labels.settings_language_label, lang_switcher, theme))
     }
 
+    fn build_update_progress_panel(
+        &self,
+        update_progress: &UpdateProgress,
+        update_error: Option<&str>,
+        failed_reason: Option<&str>,
+        theme: &'static ThemeTokens,
+    ) -> AnyElement {
+        let labels = self.locale.labels();
+        let state_retry = self.state.clone();
+        let state_panel_close = self.state.clone();
+        let retry = (update_progress.phase == UpdateProgressPhase::Failed).then(|| {
+            crate::features::main_window::updater::feedback::build_retry_button(
+                "settings-update-retry-btn",
+                labels,
+                theme,
+                move |_ev, _win, cx| {
+                    spawn_update_or_self_install_action(state_retry.clone(), cx);
+                },
+            )
+        });
+        let close = matches!(
+            update_progress.phase,
+            UpdateProgressPhase::Succeeded | UpdateProgressPhase::Failed
+        )
+        .then(|| {
+            crate::features::main_window::updater::feedback::build_close_button(
+                "settings-update-close-btn",
+                labels,
+                theme,
+                move |_ev, _win, cx| {
+                    state_panel_close.update(cx, |s, cx| {
+                        s.clear_update_error();
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        crate::features::main_window::updater::feedback::render_update_progress_panel(
+            labels,
+            update_progress,
+            update_error,
+            failed_reason,
+            theme,
+            retry,
+            close,
+        )
+    }
+
     fn render_system_section(
         &self,
         theme: &'static ThemeTokens,
@@ -141,6 +191,10 @@ impl SettingsModalView {
         let shell_status = snap.shell_status().clone();
         let hotkey_status = snap.hotkey_status().clone();
         let is_recording = snap.is_recording_hotkey();
+        let update_progress = snap.update_progress().clone();
+        let update_error = snap.update_error().map(str::to_owned);
+        let failed_reason = snap.last_stage_reason().map(str::to_owned);
+        let show_update_panel = update_progress.phase != UpdateProgressPhase::Idle;
 
         let (shell_row_label, is_shell_active) = match shell_status {
             ShellRegistrationStatus::RegisteredHealthy => (labels.settings_context_menu_on, true),
@@ -186,6 +240,14 @@ impl SettingsModalView {
             });
 
         let (channel_selector, update_button) = self.build_update_controls(theme, cx);
+        let update_panel = show_update_panel.then(|| {
+            self.build_update_progress_panel(
+                &update_progress,
+                update_error.as_deref(),
+                failed_reason.as_deref(),
+                theme,
+            )
+        });
 
         let shell_button = render_compact_toggle_pill(
             "settings-toggle-shell-menu",
@@ -200,7 +262,7 @@ impl SettingsModalView {
             },
         );
 
-        div()
+        let mut section = div()
             .w_full()
             .p(px(theme.spacing.xl))
             .rounded(px(theme.radius.md))
@@ -243,7 +305,11 @@ impl SettingsModalView {
                         });
                     }),
                 theme,
-            ))
+            ));
+        if let Some(panel) = update_panel {
+            section = section.child(panel);
+        }
+        section
     }
 
     fn build_update_controls(
@@ -314,6 +380,7 @@ impl SettingsModalView {
                 theme,
             ));
 
+        let is_update_busy = snap.is_update_busy();
         let state_upd = self.state.clone();
         let update_button =
             UiButton::new("settings-trigger-update", SharedString::from(update_button_label))
@@ -322,6 +389,7 @@ impl SettingsModalView {
                 } else {
                     ButtonVariant::FilterPill
                 })
+                .disabled(is_update_busy)
                 .fixed_width(220.0)
                 .with_theme(theme)
                 .on_click(move |_ev, _win, cx| {
@@ -717,6 +785,9 @@ fn render_segment_item(
 }
 
 fn spawn_update_or_self_install_action(state_upd: Entity<SettingsModalState>, cx: &mut App) {
+    if state_upd.read(cx).is_update_busy() {
+        return;
+    }
     let (container, channel, repo_url, is_portable, has_available, is_ready_to_restart) = {
         let snap = state_upd.read(cx);
         (
@@ -734,31 +805,27 @@ fn spawn_update_or_self_install_action(state_upd: Entity<SettingsModalState>, cx
         }
         return;
     }
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .spawn(async move {
-                use core::system::ports::shell::{ShellIntegrationPort as _, ShellMenuConfig};
-                use core::system::ports::updater::UpdaterPort as _;
-                if is_portable {
-                    if let Ok(SelfInstallStatus::InstalledCanonical { install_path }) =
-                        container.updater().perform_self_install()
-                    {
-                        let cfg = ShellMenuConfig::with_executable(install_path);
-                        let _ = container.shell_integration().register_with_config(&cfg);
-                    }
-                } else if has_available {
-                    let _ = container.updater().apply_staged_update();
-                } else {
-                    let _ = container.updater().check_for_updates(channel, &repo_url);
+    crate::features::main_window::updater::feedback::spawn_update_operation(
+        state_upd,
+        cx,
+        move || {
+            use core::system::ports::shell::{ShellIntegrationPort as _, ShellMenuConfig};
+            use core::system::ports::updater::UpdaterPort as _;
+            if is_portable {
+                if let Ok(SelfInstallStatus::InstalledCanonical { install_path }) =
+                    container.updater().perform_self_install()
+                {
+                    let cfg = ShellMenuConfig::with_executable(install_path);
+                    let _ = container.shell_integration().register_with_config(&cfg);
                 }
-            })
-            .await;
-        let _ = state_upd.update(cx, |s, cx| {
-            s.sync_from_container();
-            cx.notify();
-        });
-    })
-    .detach();
+                Ok(container.updater().stage())
+            } else if has_available {
+                container.updater().apply_staged_update()
+            } else {
+                container.updater().check_for_updates(channel, &repo_url)
+            }
+        },
+    );
 }
 
 fn spawn_channel_switch_and_check(
@@ -766,25 +833,19 @@ fn spawn_channel_switch_and_check(
     channel: UpdateChannel,
     cx: &mut App,
 ) {
+    if state.read(cx).is_update_busy() {
+        return;
+    }
     let (container, repo_url) = state.update(cx, |s, cx| {
         let _ = s.select_update_channel(channel);
         cx.notify();
         (s.container().clone(), s.global_config().update_repo_url.clone())
     });
 
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .spawn(async move {
-                use core::system::ports::updater::UpdaterPort as _;
-                let _ = container.updater().check_for_updates(channel, &repo_url);
-            })
-            .await;
-        let _ = state.update(cx, |s, cx| {
-            s.sync_from_container();
-            cx.notify();
-        });
-    })
-    .detach();
+    crate::features::main_window::updater::feedback::spawn_update_operation(state, cx, move || {
+        use core::system::ports::updater::UpdaterPort as _;
+        container.updater().check_for_updates(channel, &repo_url)
+    });
 }
 
 fn format_update_action_label(

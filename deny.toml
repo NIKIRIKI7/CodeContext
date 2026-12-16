@@ -40,7 +40,6 @@ deny = [
         "di",
         "ui",
         "app",
-        "gpui-component",
     ] },
     { name = "arboard", wrappers = [
         "platform",
@@ -48,8 +47,6 @@ deny = [
     { name = "ignore", wrappers = [
         "scanner",
         "globwalk",
-        "fluent-templates",
-        "fluent-template-macros",
     ] },
     { name = "similar", wrappers = [
         "apply",

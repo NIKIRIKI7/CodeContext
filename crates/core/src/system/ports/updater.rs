@@ -318,6 +318,20 @@ impl ReleaseManifest {
     }
 }
 
+/// Clean platform slug used in release artifact names, manifests and signatures.
+#[inline]
+pub fn release_platform_slug_for_triple(triple: &str) -> Option<&'static str> {
+    match triple {
+        "x86_64-pc-windows-msvc" => Some("windows-x64"),
+        "aarch64-pc-windows-msvc" => Some("windows-arm64"),
+        "x86_64-unknown-linux-gnu" => Some("linux-x64"),
+        "aarch64-unknown-linux-gnu" => Some("linux-arm64"),
+        "x86_64-apple-darwin" => Some("macos-x64"),
+        "aarch64-apple-darwin" => Some("macos-arm64"),
+        _ => None,
+    }
+}
+
 pub fn select_best_release<'a>(
     manifests: &'a [ReleaseManifest],
     current_version: &SemanticVersion,
@@ -424,6 +438,63 @@ pub enum UpdateStage {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateProgressPhase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Installing,
+    Restarting,
+    Succeeded,
+    Failed,
+}
+
+impl UpdateProgressPhase {
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Checking
+                | Self::Downloading
+                | Self::Verifying
+                | Self::Installing
+                | Self::Restarting
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub phase: UpdateProgressPhase,
+    pub bytes_downloaded: u64,
+    pub bytes_total: Option<u64>,
+}
+
+impl UpdateProgress {
+    #[inline]
+    pub const fn new(phase: UpdateProgressPhase) -> Self {
+        Self { phase, bytes_downloaded: 0, bytes_total: None }
+    }
+
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.phase.is_active()
+    }
+
+    #[inline]
+    pub fn percent(&self) -> Option<u8> {
+        let total = self.bytes_total?;
+        if total == 0 {
+            return Some(100);
+        }
+        let scaled = self.bytes_downloaded.min(total).saturating_mul(100) / total;
+        Some(u8::try_from(scaled).unwrap_or(100))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UpdaterPortError {
     #[error("Ошибка сетевой синхронизации релиза: {0}")]
@@ -444,6 +515,10 @@ pub trait UpdaterPort: Send + Sync {
     fn self_install_status(&self) -> SelfInstallStatus;
 
     fn stage(&self) -> UpdateStage;
+
+    fn progress(&self) -> UpdateProgress {
+        UpdateProgress::default()
+    }
 
     fn switch_channel_cached(&self, channel: UpdateChannel) -> UpdateStage {
         let _ = channel;

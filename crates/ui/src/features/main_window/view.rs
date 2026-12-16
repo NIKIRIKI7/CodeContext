@@ -618,7 +618,7 @@ impl Render for MainWindowView {
         }
 
         if update_modal_open && let Some((new_ver, ch)) = available_update {
-            root = root.child(self.render_update_available_modal(new_ver, ch, locale, theme));
+            root = root.child(self.render_update_available_modal(new_ver, ch, locale, theme, cx));
         }
 
         root

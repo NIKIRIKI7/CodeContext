@@ -54,6 +54,12 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
+      - name: Test universal Windows setup tool & check formatting
+        run: |
+          cargo fmt --manifest-path tools/windows-setup/Cargo.toml -- --check
+          cargo test --manifest-path tools/windows-setup/Cargo.toml --locked
+          cargo clippy --manifest-path tools/windows-setup/Cargo.toml --all-targets --locked -- -D warnings
+
       - name: Run Clippy strict lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -90,37 +96,37 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: app.exe
-            artifact_name: codecontext-windows-x86_64.exe
+            artifact_name: codecontext-windows-x64.exe
             run_tests: true
           - label: Windows ARM64 (MSVC)
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             bin_name: app.exe
-            artifact_name: codecontext-windows-aarch64.exe
+            artifact_name: codecontext-windows-arm64.exe
             run_tests: true
           - label: Linux x86_64 (Ubuntu/Debian/Fedora/Arch)
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin_name: app
-            artifact_name: codecontext-linux-x86_64
+            artifact_name: codecontext-linux-x64
             run_tests: true
           - label: Linux ARM64 (aarch64)
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             bin_name: app
-            artifact_name: codecontext-linux-aarch64
+            artifact_name: codecontext-linux-arm64
             run_tests: true
           - label: macOS Apple Silicon (aarch64)
             os: macos-latest
             target: aarch64-apple-darwin
             bin_name: app
-            artifact_name: codecontext-macos-aarch64
+            artifact_name: codecontext-macos-arm64
             run_tests: true
           - label: macOS Intel (x86_64)
             os: macos-latest
             target: x86_64-apple-darwin
             bin_name: app
-            artifact_name: codecontext-macos-x86_64
+            artifact_name: codecontext-macos-x64
             run_tests: false
     runs-on: ${{ matrix.os }}
     steps:

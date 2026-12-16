@@ -11,8 +11,8 @@ use core::system::ports::shell::{
     ShellIntegrationError, ShellIntegrationPort as _, ShellMenuConfig, ShellRegistrationStatus,
 };
 use core::system::ports::updater::{
-    SelfInstallStatus, SemanticVersion, SystemProbeReport, UpdateChannel, UpdateStage,
-    UpdaterPort as _, UpdaterPortError,
+    SelfInstallStatus, SemanticVersion, SystemProbeReport, UpdateChannel, UpdateProgress,
+    UpdateProgressPhase, UpdateStage, UpdaterPort as _, UpdaterPortError,
 };
 use di::AppContainer;
 
@@ -76,6 +76,8 @@ pub struct SettingsModalState {
     hotkey_status: HotkeyRegistrationStatus,
     update_channel: UpdateChannel,
     update_stage: UpdateStage,
+    update_progress: UpdateProgress,
+    update_error: Option<String>,
     self_install_status: SelfInstallStatus,
     locale: AppLocale,
     theme_variant: ThemeVariant,
@@ -104,6 +106,7 @@ impl SettingsModalState {
         };
         let update_channel = UpdateChannel::parse(&global_config.update_channel);
         let update_stage = container.updater().stage();
+        let update_progress = container.updater().progress();
         let self_install_status = container.updater().self_install_status();
 
         let json_str = container.export_global_settings_json();
@@ -114,6 +117,8 @@ impl SettingsModalState {
             hotkey_status,
             update_channel,
             update_stage,
+            update_progress,
+            update_error: None,
             self_install_status,
             locale: AppLocale::default(),
             theme_variant: ThemeVariant::default(),
@@ -535,6 +540,21 @@ impl SettingsModalState {
     }
 
     #[inline]
+    pub const fn update_progress(&self) -> &UpdateProgress {
+        &self.update_progress
+    }
+
+    #[inline]
+    pub fn update_error(&self) -> Option<&str> {
+        self.update_error.as_deref()
+    }
+
+    #[inline]
+    pub fn is_update_busy(&self) -> bool {
+        self.update_progress.is_active()
+    }
+
+    #[inline]
     pub const fn self_install_status(&self) -> &SelfInstallStatus {
         &self.self_install_status
     }
@@ -551,8 +571,45 @@ impl SettingsModalState {
 
     pub fn sync_from_container(&mut self) {
         self.update_stage = self.container.updater().stage();
+        self.update_progress = self.container.updater().progress();
         self.self_install_status = self.container.updater().self_install_status();
         self.shell_status = self.container.shell_integration().status();
+    }
+
+    pub fn poll_update_progress(&mut self) -> bool {
+        let next_progress = self.container.updater().progress();
+        let next_stage = self.container.updater().stage();
+        let changed = next_progress != self.update_progress || next_stage != self.update_stage;
+        if changed {
+            self.update_progress = next_progress;
+            self.update_stage = next_stage;
+        }
+        changed
+    }
+
+    pub fn begin_update_operation(&mut self) {
+        self.update_error = None;
+        self.update_progress = UpdateProgress::new(UpdateProgressPhase::Checking);
+    }
+
+    pub fn record_update_error(&mut self, reason: String) {
+        if reason.trim().is_empty() {
+            self.update_error = None;
+        } else {
+            self.update_error = Some(reason);
+        }
+    }
+
+    pub fn clear_update_error(&mut self) {
+        self.update_error = None;
+    }
+
+    #[inline]
+    pub fn last_stage_reason(&self) -> Option<&str> {
+        match &self.update_stage {
+            UpdateStage::Failed { reason } => Some(reason.as_str()),
+            _ => None,
+        }
     }
 
     pub fn select_update_channel(&mut self, channel: UpdateChannel) -> Result<(), ConfigPortError> {
@@ -563,42 +620,93 @@ impl SettingsModalState {
         let updated = self.container.preset_service().set_update_channel(channel.as_str())?;
         self.global_config = updated;
         self.update_stage = self.container.updater().switch_channel_cached(channel);
+        self.update_progress = self.container.updater().progress();
+        self.update_error = None;
         Ok(())
     }
 
     pub fn check_for_updates(&mut self) -> Result<UpdateStage, UpdaterPortError> {
-        let stage = self
+        self.begin_update_operation();
+        let result = self
             .container
             .updater()
-            .check_for_updates(self.update_channel, &self.global_config.update_repo_url)?;
-        self.update_stage = stage.clone();
-        Ok(stage)
+            .check_for_updates(self.update_channel, &self.global_config.update_repo_url);
+        match result {
+            Ok(stage) => {
+                self.update_stage = stage.clone();
+                self.update_progress = self.container.updater().progress();
+                self.update_error = None;
+                Ok(stage)
+            }
+            Err(err) => {
+                self.update_stage = self.container.updater().stage();
+                self.update_progress = self.container.updater().progress();
+                self.update_error = Some(err.to_string());
+                Err(err)
+            }
+        }
     }
 
     pub fn trigger_update_or_self_install(&mut self) -> Result<(), UpdaterPortError> {
         if let SelfInstallStatus::PortableMode { .. } = self.self_install_status {
-            let status = self.container.updater().perform_self_install()?;
+            self.begin_update_operation();
+            let status = match self.container.updater().perform_self_install() {
+                Ok(status) => status,
+                Err(err) => {
+                    self.update_progress = self.container.updater().progress();
+                    self.update_error = Some(err.to_string());
+                    return Err(err);
+                }
+            };
             if let SelfInstallStatus::InstalledCanonical { ref install_path } = status {
                 let cfg = ShellMenuConfig::with_executable(install_path.clone());
                 let _ = self.container.shell_integration().register_with_config(&cfg);
                 self.shell_status = self.container.shell_integration().status_for_config(&cfg);
             }
             self.self_install_status = status;
+            self.update_progress = self.container.updater().progress();
+            self.update_error = None;
             return Ok(());
         }
 
+        self.begin_update_operation();
         match self.update_stage {
             UpdateStage::UpdateAvailable { .. } => {
-                self.update_stage = self.container.updater().apply_staged_update()?;
+                match self.container.updater().apply_staged_update() {
+                    Ok(stage) => {
+                        self.update_stage = stage;
+                        self.update_progress = self.container.updater().progress();
+                        self.update_error = None;
+                    }
+                    Err(err) => {
+                        self.update_stage = self.container.updater().stage();
+                        self.update_progress = self.container.updater().progress();
+                        self.update_error = Some(err.to_string());
+                        return Err(err);
+                    }
+                }
             }
             UpdateStage::Idle
             | UpdateStage::UpToDate { .. }
             | UpdateStage::ReadyToRestart { .. }
             | UpdateStage::Failed { .. } => {
-                self.update_stage = self
+                match self
                     .container
                     .updater()
-                    .check_for_updates(self.update_channel, &self.global_config.update_repo_url)?;
+                    .check_for_updates(self.update_channel, &self.global_config.update_repo_url)
+                {
+                    Ok(stage) => {
+                        self.update_stage = stage;
+                        self.update_progress = self.container.updater().progress();
+                        self.update_error = None;
+                    }
+                    Err(err) => {
+                        self.update_stage = self.container.updater().stage();
+                        self.update_progress = self.container.updater().progress();
+                        self.update_error = Some(err.to_string());
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(())

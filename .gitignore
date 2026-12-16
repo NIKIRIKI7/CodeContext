@@ -1,5 +1,6 @@
 # 1. Артефакты сборки Rust и Cargo
 /target/
+/tools/windows-setup/target/
 **/*.rs.bk
 *.pdb
 
@@ -46,5 +47,6 @@ srcipts/
 app.exe
 Текстовый документ.txt
 Cargo.lock
+!tools/windows-setup/Cargo.lock
 check_quality.bat
 run_benchmarks_and_qa.bat

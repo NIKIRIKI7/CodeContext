@@ -14,7 +14,6 @@ ui.workspace = true
 platform.workspace = true
 config.workspace = true
 gpui.workspace = true
-gpui-component.workspace = true
 anyhow.workspace = true
 mimalloc.workspace = true
 
@@ -32,6 +31,5 @@ ignored = [
     "platform",
     "config",
     "gpui",
-    "gpui-component",
     "anyhow",
 ]

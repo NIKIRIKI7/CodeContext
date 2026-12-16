@@ -5,8 +5,8 @@ use core::preset::models::resolution::{
 };
 use core::system::ports::updater::{SemanticVersion, UpdateChannel, UpdateStage, UpdaterPort as _};
 use gpui::{
-    App, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, App, ClipboardItem, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::features::main_window::components::activity_rail::ActivityRailComponent;
@@ -274,21 +274,101 @@ impl MainWindowView {
         )
     }
 
+    fn build_update_retry_button(
+        &self,
+        labels: &'static crate::locale::UiLabels,
+        theme: &'static ThemeTokens,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let state_retry = self.settings_state.clone();
+        let container_retry = self.container.clone();
+        let channel_retry = state_retry.read(cx).update_channel();
+        let repo_retry = state_retry.read(cx).global_config().update_repo_url.clone();
+        let apply_mode =
+            matches!(state_retry.read(cx).update_stage(), UpdateStage::UpdateAvailable { .. });
+        crate::features::main_window::updater::feedback::build_retry_button(
+            "update-modal-retry-btn",
+            labels,
+            theme,
+            move |_ev, _win, cx| {
+                let container = container_retry.clone();
+                let repo_retry = repo_retry.clone();
+                crate::features::main_window::updater::feedback::spawn_update_and_restart(
+                    state_retry.clone(),
+                    cx,
+                    move || {
+                        use core::system::ports::updater::UpdaterPort as _;
+                        if apply_mode {
+                            let stage = container.updater().apply_staged_update()?;
+                            if matches!(stage, UpdateStage::ReadyToRestart { .. }) {
+                                container.updater().restart_into_updated_binary()?;
+                            }
+                            Ok(stage)
+                        } else {
+                            container.updater().check_for_updates(channel_retry, &repo_retry)
+                        }
+                    },
+                );
+            },
+        )
+    }
+
+    fn build_update_modal_close_panel_button(
+        &self,
+        labels: &'static crate::locale::UiLabels,
+        theme: &'static ThemeTokens,
+    ) -> AnyElement {
+        let state_close_panel = self.settings_state.clone();
+        let state_close_main = self.state.clone();
+        crate::features::main_window::updater::feedback::build_close_button(
+            "update-modal-close-state-btn",
+            labels,
+            theme,
+            move |_ev, _win, cx| {
+                if state_close_panel.read(cx).is_update_busy() {
+                    return;
+                }
+                state_close_panel.update(cx, |s, cx| {
+                    s.clear_update_error();
+                    cx.notify();
+                });
+                state_close_main.update(cx, |s, cx| {
+                    s.dismiss_update_modal();
+                    cx.notify();
+                });
+            },
+        )
+    }
+
     pub(crate) fn render_update_available_modal(
         &self,
         new_version: SemanticVersion,
         channel: UpdateChannel,
         locale: AppLocale,
         theme: &'static ThemeTokens,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        use core::system::ports::updater::UpdateProgressPhase;
         let colors = &theme.colors;
         let labels = locale.labels();
         let current_ver = self.container.updater().current_version();
         let state_dismiss = self.state.clone();
-        let state_dismiss_btn = self.state.clone();
+        let state_later = self.state.clone();
         let update_now_btn = self.build_update_now_button(labels, theme);
+        let progress = self.settings_state.read(cx).update_progress().clone();
+        let update_error = self.settings_state.read(cx).update_error().map(str::to_owned);
+        let failed_reason = self.settings_state.read(cx).last_stage_reason().map(str::to_owned);
+        let is_busy = self.settings_state.read(cx).is_update_busy();
+        let show_progress = progress.phase != UpdateProgressPhase::Idle;
+        let settings_for_close = self.settings_state.clone();
 
-        ModalDialogShell::new(
+        let retry = (progress.phase == UpdateProgressPhase::Failed)
+            .then(|| self.build_update_retry_button(labels, theme, cx));
+        let close_panel =
+            matches!(progress.phase, UpdateProgressPhase::Succeeded | UpdateProgressPhase::Failed)
+                .then(|| self.build_update_modal_close_panel_button(labels, theme));
+
+        let mut dialog = ModalDialogShell::new(
             "update-available-modal-backdrop",
             "update-available-modal-dialog",
             "update-available-close-btn",
@@ -298,6 +378,10 @@ impl MainWindowView {
         .leading_icon(UiIcon::Package)
         .with_theme(theme)
         .on_close(move |_ev, _win, cx| {
+            let busy = settings_for_close.read(cx).is_update_busy();
+            if busy {
+                return;
+            }
             state_dismiss.update(cx, |s, cx| {
                 s.dismiss_update_modal();
                 cx.notify();
@@ -326,27 +410,39 @@ impl MainWindowView {
                     labels.update_modal_new_label,
                     channel.display_name()
                 ))),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(theme.spacing.sm))
-                .child(
-                    UiButton::new("btn-update-later", labels.btn_update_later)
-                        .variant(ButtonVariant::Secondary)
-                        .with_theme(theme)
-                        .on_click(move |_ev, _win, cx| {
-                            state_dismiss_btn.update(cx, |s, cx| {
-                                s.dismiss_update_modal();
-                                cx.notify();
-                            });
-                        }),
-                )
-                .child(update_now_btn),
-        )
+        );
+
+        if show_progress {
+            dialog = dialog.child(
+                crate::features::main_window::updater::feedback::render_update_progress_panel(
+                    labels,
+                    &progress,
+                    update_error.as_deref(),
+                    failed_reason.as_deref(),
+                    theme,
+                    retry,
+                    close_panel,
+                ),
+            );
+        }
+
+        let mut footer =
+            div().w_full().flex().flex_row().justify_end().gap(px(theme.spacing.sm)).child(
+                UiButton::new("btn-update-later", labels.btn_update_later)
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(is_busy)
+                    .with_theme(theme)
+                    .on_click(move |_ev, _win, cx| {
+                        state_later.update(cx, |s, cx| {
+                            s.dismiss_update_modal();
+                            cx.notify();
+                        });
+                    }),
+            );
+        if !is_busy {
+            footer = footer.child(update_now_btn);
+        }
+        dialog.child(footer)
     }
 
     pub(crate) fn build_activity_rail(
@@ -714,7 +810,6 @@ impl MainWindowView {
         labels: &'static crate::locale::UiLabels,
         theme: &'static ThemeTokens,
     ) -> UiButton {
-        let state_now = self.state.clone();
         let settings_now = self.settings_state.clone();
         let container_now = self.container.clone();
 
@@ -722,29 +817,18 @@ impl MainWindowView {
             .variant(ButtonVariant::Primary)
             .with_theme(theme)
             .on_click(move |_ev, _win, cx| {
-                state_now.update(cx, |s, cx| {
-                    s.close_update_modal();
-                    cx.notify();
-                });
-                let c_bg = container_now.clone();
-                let c_restart = container_now.clone();
-                let settings_after = settings_now.clone();
-                cx.spawn(async move |cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { c_bg.updater().apply_staged_update() })
-                        .await;
-                    let _ = settings_after.update(cx, |s, cx| {
-                        s.sync_from_container();
-                        cx.notify();
-                    });
-                    if matches!(res, Ok(UpdateStage::ReadyToRestart { .. }))
-                        && c_restart.updater().restart_into_updated_binary().is_ok()
-                    {
-                        let _ = cx.update(|app| app.quit());
-                    }
-                })
-                .detach();
+                if settings_now.read(cx).is_update_busy() {
+                    return;
+                }
+                let container = container_now.clone();
+                crate::features::main_window::updater::feedback::spawn_update_and_restart(
+                    settings_now.clone(),
+                    cx,
+                    move || {
+                        use core::system::ports::updater::UpdaterPort as _;
+                        container.updater().apply_staged_update()
+                    },
+                );
             })
     }
 
