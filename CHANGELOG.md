@@ -13,6 +13,20 @@
 
 ---
 
+## [0.4.1] - 2026-12-16
+
+### Исправлено (Fixed)
+- **Синхронизация сборочных метаданных (`Cargo.toml`, `deny.toml`, `Cargo.lock`)**: убраны лишние workspace-метаданные и неиспользуемые зависимости (`gpui-component`, `fluent-templates`, `libc`, `anyhow` в `apply`/`config`/`ui`); `unic-langid` включает фичу `macros`.
+- **Шаблоны промптов (`crates/config`)**: `sanitize_template` гарантирует наличие встроенных `prompt_blocks` в конфигурации.
+
+### Добавлено (Added)
+- **Прогресс обновления в UI (`crates/core`, `crates/platform`, `crates/ui`, `assets/locales.json`)**: фазы `Checking` / `Downloading` / `Verifying` / `Installing` / `Restarting` / `Succeeded` / `Failed`, счётчик байтов/процентов и анимированная панель прогресса в настройках и модалке обновления, кнопки повтора/закрытия и локализованные RU/EN строки.
+- **Чистые слаги платформ в релизах**: `windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` для артефактов, `SHA256SUMS.txt`, манифеста и подписей; обновлённый `SystemUpdater` и подстановка рекомендаций в мастере настройки.
+- **Универсальный Windows-установщик (`tools/windows-setup`)**: отдельный крейт `codecontext-setup-windows`, определяющий архитектуру и скачивающий нужный релизный `.exe`, с тестами и сборкой в CI/release workflow.
+- **IDE-ссылки и навигация в CI**: обновлены имена артефактов в CI и release workflow; добавлены проверки универсального установщика (`fmt`, `test --locked`, `clippy -D warnings`).
+
+---
+
 ## [0.4.0] - 2026-12-15
 
 ### Добавлено (Added)

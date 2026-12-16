@@ -13,6 +13,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.4.1] - 2026-12-16
+
+### Fixed
+- **Build metadata cleanup (`Cargo.toml`, `deny.toml`, `Cargo.lock`)**: removed redundant workspace metadata and unused dependencies (`gpui-component`, `fluent-templates`, `libc`, `anyhow` in `apply`/`config`/`ui`); enabled the `unic-langid` `macros` feature.
+- **Prompt templates (`crates/config`)**: `sanitize_template` now guarantees that built-in `prompt_blocks` are present in configuration files.
+
+### Added
+- **Updater progress in the UI (`crates/core`, `crates/platform`, `crates/ui`, `assets/locales.json`)**: `Checking` / `Downloading` / `Verifying` / `Installing` / `Restarting` / `Succeeded` / `Failed` phases, byte/percentage counters, an animated progress panel in both Settings and the update-available modal, retry/close actions, and localized RU/EN strings.
+- **Clean release platform slugs**: `windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` across artifacts, `SHA256SUMS.txt`, the release manifest, and signatures; updated `SystemUpdater` and the setup wizard's recommended target.
+- **Universal Windows setup executable (`tools/windows-setup`)**: standalone `codecontext-setup-windows` crate that detects CPU architecture and downloads the matching release `.exe`, with tests and CI/release workflow integration.
+- **CI artifact naming and checks**: updated CI and release artifact names to clean slugs; added formatting, locked tests, and strict Clippy checks for the universal setup tool.
+
+---
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
